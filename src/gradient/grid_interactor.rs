@@ -1,29 +1,29 @@
 use std::{cell::RefCell, rc::Rc};
-use queues::{IsQueue, Queue};
+use queues::{IsQueue};
 
-use crate::{ gradient::grid::Grid, input_handling::{InputHandler, MouseButton, MouseEventData, MouseSubscription}};
+use crate::{ gradient::{grid::Grid, grid_renderer::GridRenderer}, input_handling::{InputHandler, MouseButton, MouseEventData, MouseSubscription}};
 
 
 pub struct GridInteractor {
-  is_dragging: bool,
-  // Radius of the brush (in scaled pixels)
   brush_radius: f32,
-  velocity_force: f32,
+
+  is_dragging: bool,
   mouse_pressed_btn: MouseButton,
   grid: Rc<RefCell<Grid>>,
+  grid_renderer: Rc<RefCell<GridRenderer>>,
   mouse_up_sub: Option<MouseSubscription>,
   mouse_down_sub: Option<MouseSubscription>,
   mouse_move_sub: Option<MouseSubscription>,
 }
 
 impl GridInteractor {
-  pub fn new(grid: Rc<RefCell<Grid>>, brush_radius: f32, velocity_force: f32) -> GridInteractor {
+  pub fn new(grid: Rc<RefCell<Grid>>, grid_renderer: Rc<RefCell<GridRenderer>>, brush_radius: f32) -> GridInteractor {
     GridInteractor {
       is_dragging: false,
       brush_radius,
-      velocity_force,
       mouse_pressed_btn: MouseButton::Left,
       grid,
+      grid_renderer,
       mouse_down_sub: None,
       mouse_move_sub: None,
       mouse_up_sub: None
@@ -89,8 +89,9 @@ impl GridInteractor {
     }
 
     let mut grid = self.grid.borrow_mut();
-    let cs_x = grid.render_size_x / grid.w as f32;
-    let cs_y = grid.render_size_y / grid.h as f32;
+    let grid_renderer = self.grid_renderer.borrow();
+    let cs_x = grid_renderer.size_x / grid.w as f32;
+    let cs_y = grid_renderer.size_y / grid.h as f32;
 
     // Calculate a bounding box of cells to avoid checking the entire grid
     let min_x = ((pos.0 - self.brush_radius) / cs_x).max(0.0).floor() as usize;

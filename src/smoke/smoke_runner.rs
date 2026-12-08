@@ -28,7 +28,7 @@ impl Smoke {
   ) -> Smoke {
     let cell_size = (width / cell_count_x as f32).min(height / cell_count_y as f32);
 
-    let grid = Rc::new(RefCell::new(GridGpu::new(
+    let grid: Rc<RefCell<GridGpu>> = Rc::new(RefCell::new(GridGpu::new(
       cell_count_x,
       cell_count_y,
       density, 

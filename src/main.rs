@@ -10,6 +10,7 @@ mod gradient;
 mod compute_ext;
 
 use crate::compute_ext::ComputeExt;
+use crate::gradient::gradient_runner::Gradient;
 use crate::gradient::grid::Grid;
 // use crate::flow_field::Field;
 use crate::input_handling::*;
@@ -138,12 +139,13 @@ fn main() {
   };
   
   let mut worlds: Vec<Box<dyn Updater>> = vec![
-    Box::new(Grid::new(
+    Box::new(Gradient::new(
       100, 
       100,
       400.0,
       400.0,
       MoveData::new(0.95, 1.0),
+      1.0,
       0.2
     )),
     Box::new(Mandelbrot::new(
