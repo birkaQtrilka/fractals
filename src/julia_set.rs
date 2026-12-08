@@ -27,9 +27,8 @@ impl JuliaSet {
     julia_const_name: &str,
     julia_const_speed: f64,
     save_file_path: &str,
-    max_iterations: u32,
   ) -> JuliaSet {
-    let mandelbrot = Mandelbrot::new(mover, zoom_name, pos_name, frag_path, max_iterations);
+    let mandelbrot = Mandelbrot::new(mover, zoom_name, pos_name, frag_path);
     
     let save_file = OpenOptions::new()
       .create(true)

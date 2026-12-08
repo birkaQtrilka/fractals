@@ -6,9 +6,11 @@ mod mover;
 mod julia_set;
 mod flow_field;
 mod smoke;
+mod gradient;
 mod compute_ext;
 
 use crate::compute_ext::ComputeExt;
+use crate::gradient::grid::Grid;
 // use crate::flow_field::Field;
 use crate::input_handling::*;
 use crate::julia_set::JuliaSet;
@@ -18,7 +20,7 @@ use crate::smoke::smoke_runner::Smoke;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant; // <-- Added for time tracking
+use std::time::Instant;
 
 use beryllium::events::{SDLK_1, SDLK_m};
 use beryllium::{
@@ -95,14 +97,6 @@ fn main() {
     Rc::new(ComputeExt::load(|name| win.get_proc_address(name.as_ptr().cast())))
   };
   
-  // unsafe {
-  //   glEnable(GL_DEBUG_OUTPUT);
-  //   glDebugMessageCallback(Some(debug_callback), std::ptr::null());
-  // }
-
-  // assert!(!compute_extern.dispatch_compute.is_null());
-  // assert!(!compute_extern.memory_barrier.is_null());
-  
   let version = unsafe { std::ffi::CStr::from_ptr(glGetString(GL_VERSION) as *const i8) };
   println!("OpenGL version: {:?}", version);
   
@@ -144,12 +138,19 @@ fn main() {
   };
   
   let mut worlds: Vec<Box<dyn Updater>> = vec![
+    Box::new(Grid::new(
+      100, 
+      100,
+      400.0,
+      400.0,
+      MoveData::new(0.95, 1.0),
+      0.2
+    )),
     Box::new(Mandelbrot::new(
       MoveData::new(0.95,0.02), 
       "zoom", 
       "offset", 
       "assets/shaders/mandelbrot/mandelbrot.fs",
-      250
     )),
     Box::new(JuliaSet::new(
       MoveData::new(0.95,0.02), 
@@ -159,7 +160,6 @@ fn main() {
       "julia_const",
       0.001,
       "save-file.txt",
-      250
     )),
     Box::new(Smoke::start(
       ctx.window_w as f32, 
@@ -172,7 +172,7 @@ fn main() {
       Rc::clone(&compute_extern),
     )),
   ];
-  let mut world_index = 2;
+  let mut world_index = 0;
 
   let start_time = Instant::now();
   let mut last_frame_time = start_time;
@@ -180,7 +180,7 @@ fn main() {
   let mut fps_timer = start_time;
   let mut frames_this_second = 0;
   worlds[world_index].on_enable();
-
+  
   'main_loop: loop {
     let current_time = Instant::now();
     ctx.delta_time = current_time.duration_since(last_frame_time).as_secs_f32();
@@ -208,17 +208,18 @@ fn main() {
 
     worlds[world_index].update(&ctx);
     {
-      let inp = ctx.input_handler.borrow();
-      if inp.is_key_down(SDLK_1) {
+      let (switch_world, print_fps) = {
+        let inp = ctx.input_handler.borrow();
+        (inp.is_key_down(SDLK_1), inp.is_key_down(SDLK_m))
+      }; // borrow dropped here
+
+      if switch_world {
         worlds[world_index].on_disable();
-        
-        if world_index == worlds.len()-1 {world_index = 0;}
-        else {world_index += 1;}
-        
+        world_index = (world_index + 1) % worlds.len();
         worlds[world_index].on_enable();
-      } else if inp.is_key_down(SDLK_m) {
-        println!("{}", frames_this_second as f32 / fps_elapsed)
-      }   
+      } else if print_fps {
+        println!("{}", frames_this_second as f32 / fps_elapsed);
+      } 
     }
 
     unsafe {

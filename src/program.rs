@@ -15,7 +15,6 @@ pub struct Mandelbrot {
   pos_location: i32,
   max_iterations_location: i32,
   pub program: ShaderProgram,
-  max_iterations: u32,
 }
 
 impl Mandelbrot {
@@ -24,7 +23,6 @@ impl Mandelbrot {
     zoom_name: &str,
     pos_name: &str,
     frag_path: &str,
-    max_iterations: u32,
   ) -> Mandelbrot 
     {
     let vert_shader = fs::read_to_string("assets/shaders/screen_uv.vs")
@@ -39,7 +37,6 @@ impl Mandelbrot {
       zoom_location:           program.get_unif_location(zoom_name),
       pos_location:            program.get_unif_location(pos_name),
       max_iterations_location: program.get_unif_location("max_iterations"),
-      max_iterations,
       program,
     }
   }
