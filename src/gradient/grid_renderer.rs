@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
 use std::rc::Rc;
-use ogl33::GL_CLAMP_TO_EDGE;
+use ogl33::{GL_CLAMP_TO_EDGE, GL_R8UI, GL_RED_INTEGER};
 use ogl33::GL_NEAREST;
 use ogl33::GL_R8;
 use ogl33::GL_RED;
@@ -67,11 +67,11 @@ impl GridRenderer {
       glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_R8 as GLint,
+        GL_R8UI as GLint,
         g.w as i32,
         g.h as i32,
         0,
-        GL_RED,
+        GL_RED_INTEGER,
         GL_UNSIGNED_BYTE,
         std::ptr::null()
       );
@@ -87,6 +87,14 @@ impl GridRenderer {
     }
   }
 
+  pub fn zoom(&self) -> f32 {
+    self.mover.zoom as f32
+  }
+
+  pub fn offset(&self) -> (f32, f32) {
+    (self.mover.pos.0 as f32, self.mover.pos.1 as f32) 
+  }
+
   pub fn update_container(&self) {
      unsafe {
       glBindTexture(GL_TEXTURE_2D, self.texture);
@@ -98,7 +106,7 @@ impl GridRenderer {
         0, 0,
         g.w as i32,
         g.h as i32,
-        GL_RED,
+        GL_RED_INTEGER,
         GL_UNSIGNED_BYTE,
         g.container.as_ptr() as *const c_void,
       );

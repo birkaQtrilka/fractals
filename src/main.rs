@@ -137,7 +137,10 @@ fn main() {
     delta_time: 0.0,
     fps: 0.0,
   };
-  
+  let mut vp = [0i32; 4];
+  unsafe { glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr()); }
+  let dpi_scale = vp[2] as f32 / resolotion.0 as f32;   // 1.0 on a normal display
+
   let mut worlds: Vec<Box<dyn Updater>> = vec![
     Box::new(Gradient::new(
       100, 
@@ -145,8 +148,11 @@ fn main() {
       400.0,
       400.0,
       MoveData::new(0.95, 1.0),
-      1.0,
-      0.2
+      3.0,
+      0.001,
+      Rc::clone(&ctx.input_handler),
+      resolotion,
+      dpi_scale
     )),
     Box::new(Mandelbrot::new(
       MoveData::new(0.95,0.02), 

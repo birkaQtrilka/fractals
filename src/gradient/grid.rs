@@ -17,7 +17,22 @@ impl Grid {
   ) -> Grid {
     
     let size: usize = w * h;
-    let mut container = vec![0; size];
+    let container = vec![0; size];
+    
+    let mut g =Grid {
+      w,
+      h,
+      container,
+      burning: Queue::new(),
+    };
+    g.reset();
+    g
+  }
+
+  pub fn reset(&mut self) {
+    let w = self.w;
+    let h = self.h;
+    let size = w * h;
     let radius = (std::cmp::min(w,h) / 2) as f32;
     let mid_x = (w / 2) as f32;
     let mid_y = (h / 2) as f32;
@@ -25,20 +40,11 @@ impl Grid {
     for i in 0..size {
       let x = (i % w) as f32;
       let y = (i / w) as f32;
-      // println!("{x}\n{y}");
       let mut chance =  (1.0 - (Grid::dist(x, y, mid_x, mid_y) / radius)).max(0.0);
-      // println!("{}", chance);
       chance = Grid::ease(chance);
       let toss = rand::random_bool(chance as f64);
-      if toss { container[i] = 255; }
-      else  { container[i] = 0; }
-    }
-    
-    Grid {
-      w,
-      h,
-      container,
-      burning: Queue::new(),
+      if toss { self.container[i] = 0; }
+      else  { self.container[i] = 255; }
     }
   }
 
@@ -51,10 +57,10 @@ impl Grid {
   } 
 
   pub fn spread_fire(&mut self) {
-    while let Ok(index) = self.burning.remove() {
+    if let Ok(index) = self.burning.remove() {
       let x = (index % self.w) as isize;
       let y = (index / self.w) as isize;
-      
+      // let mut burned = false;
       for dy in -1..=1 {
         for dx in -1..=1 {
           if dx == 0 && dy == 0 { continue; }
@@ -64,12 +70,18 @@ impl Grid {
           }
           let i = self.to_flat_arr_index(nx as usize, ny as usize);
           if self.container[i] == 0 {
-            self.burning.add(i).unwrap();
-            self.container[i] = 1;
+            // burned = true;
+            self.burn(i);
           }
         }
       }
+      // if !burned
     }
+  }
+
+  pub fn burn(&mut self, i: usize) {
+    self.burning.add(i).unwrap();
+    self.container[i] = 50;
   }
 
   fn to_flat_arr_index(&self, x: usize, y: usize) -> usize {
