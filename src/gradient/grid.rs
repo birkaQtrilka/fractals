@@ -33,19 +33,31 @@ impl Grid {
     let w = self.w;
     let h = self.h;
     let size = w * h;
-    let radius = (std::cmp::min(w,h) / 2) as f32;
+    let radius = std::cmp::min(w,h) as f32 / 2.0;
     let mid_x = (w / 2) as f32;
     let mid_y = (h / 2) as f32;
 
     for i in 0..size {
       let x = (i % w) as f32;
       let y = (i / w) as f32;
-      let mut chance =  (1.0 - (Grid::dist(x, y, mid_x, mid_y) / radius)).max(0.0);
+      let dist = Grid::dist(x, y, mid_x, mid_y);
+
+      let mut chance =  (1.0 - ( dist / radius)).max(0.1);
       chance = Grid::ease(chance);
       let toss = rand::random_bool(chance as f64);
       if toss { self.container[i] = 0; }
       else  { self.container[i] = 255; }
+
+      if toss && dist >= radius - radius * 0.21 && dist <= radius - radius * 0.2 {
+        self.burn(i);
+      }
+
+      if (toss && dist < radius* 0.02 ){
+        self.burn(i);
+      }
     }
+
+
   }
 
   fn ease(t: f32) -> f32 {
@@ -57,10 +69,11 @@ impl Grid {
   } 
 
   pub fn spread_fire(&mut self) {
-    if let Ok(index) = self.burning.remove() {
+    let mut burned = false;
+    
+    while !burned && let Ok(index) = self.burning.remove() {
       let x = (index % self.w) as isize;
       let y = (index / self.w) as isize;
-      // let mut burned = false;
       for dy in -1..=1 {
         for dx in -1..=1 {
           if dx == 0 && dy == 0 { continue; }
@@ -70,12 +83,13 @@ impl Grid {
           }
           let i = self.to_flat_arr_index(nx as usize, ny as usize);
           if self.container[i] == 0 {
-            // burned = true;
+            burned = true;
             self.burn(i);
           }
         }
       }
-      // if !burned
+
+      if !burned { self.container[index] = 51; }
     }
   }
 

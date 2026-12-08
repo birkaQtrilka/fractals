@@ -139,17 +139,22 @@ fn main() {
   };
   let mut vp = [0i32; 4];
   unsafe { glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr()); }
-  let dpi_scale = vp[2] as f32 / resolotion.0 as f32;   // 1.0 on a normal display
-
+  let dpi_scale = vp[2] as f32 / resolotion.0 as f32;
+  let grid_size = (400.0_f32, 400.0_f32);
+  let init_zoom = 0.49_f64;
+  let centered_pos = (
+    (vp[2] as f64 - grid_size.0 as f64 / init_zoom) / 2.0,
+    (vp[3] as f64 - grid_size.1 as f64 / init_zoom) / 2.0,
+  );
   let mut worlds: Vec<Box<dyn Updater>> = vec![
     Box::new(Gradient::new(
-      100, 
-      100,
+      300, 
+      300,
       400.0,
       400.0,
-      MoveData::new(0.95, 1.0),
+      MoveData::new_defaults(0.95, 3.0, centered_pos, init_zoom, false),
       3.0,
-      0.001,
+      0.0001,
       Rc::clone(&ctx.input_handler),
       resolotion,
       dpi_scale
