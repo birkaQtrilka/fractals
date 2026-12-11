@@ -1,7 +1,7 @@
 use std::{fs::{File, OpenOptions}, io::{BufRead, BufReader, Seek, SeekFrom, Write}};
 
 use beryllium::events::{SDLK_a, SDLK_j, SDLK_k, SDLK_o, SDLK_p, SDLK_q, SDLK_s, SDLK_w};
-use ogl33::{glUniform4f};
+use gl33::global_loader::glUniform4f;
 
 use crate::{Context, input_handling::PressState, mover::MoveData, program::{Mandelbrot, Updater}};
 

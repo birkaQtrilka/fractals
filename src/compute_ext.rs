@@ -1,17 +1,17 @@
 use std::ffi::c_void;
-use ogl33::{GLuint, GLenum, GLint, GLsizei, GLbitfield, GLboolean};
+use gl33::{GLenum, GLbitfield};
 
-pub const GL_COMPUTE_SHADER: GLenum = 0x91B9;
-pub const GL_SHADER_STORAGE_BUFFER: GLenum = 0x90D2;
-pub const GL_SHADER_STORAGE_BARRIER_BIT: GLbitfield = 0x2000;
-pub const GL_ALL_BARRIER_BITS: GLbitfield = 0xFFFFFFFF;
-pub const GL_READ_WRITE: GLenum = 0x88BA;
-pub const GL_RGBA32F: GLenum = 0x8814;
+pub const GL_COMPUTE_SHADER: GLenum = GLenum(0x91B9);
+pub const GL_SHADER_STORAGE_BUFFER: GLenum = GLenum(0x90D2);
+pub const GL_SHADER_STORAGE_BARRIER_BIT: GLbitfield = GLbitfield(0x2000);
+pub const GL_ALL_BARRIER_BITS: GLbitfield = GLbitfield(0xFFFFFFFF);
+pub const GL_READ_WRITE: GLenum = GLenum(0x88BA);
+pub const GL_RGBA32F: GLenum = GLenum(0x8814);
 
-type DispatchComputeFn = unsafe extern "system" fn(GLuint, GLuint, GLuint);
+type DispatchComputeFn = unsafe extern "system" fn(u32, u32, u32);
 type MemoryBarrierFn = unsafe extern "system" fn(GLbitfield);
 type BindImageTextureFn = unsafe extern "system" fn(
-  GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum,
+  u32, u32, i32, u8, i32, GLenum, GLenum,
 );
 
 pub struct ComputeExt {

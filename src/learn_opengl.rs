@@ -1,4 +1,5 @@
-use ogl33::*;
+use gl33::*;
+use gl33::global_loader::*;
 use std::os::raw::c_void;
 use std::ffi::CString;
 
@@ -10,7 +11,7 @@ pub fn clear_color(r: f32, g: f32, b: f32, a: f32) {
 }
 /// Basic wrapper for a VAO or [Vertex Array
 /// Object](https://www.khronos.org/opengl/wiki/Vertex_Specification#Vertex_Array_Object).
-pub struct VertexArray(pub GLuint);
+pub struct VertexArray(pub u32);
 impl VertexArray {
   /// Creates a new vertex array object
   pub fn new() -> Option<Self> {
@@ -38,14 +39,22 @@ impl VertexArray {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferType {
   /// Array Buffers holds arrays of vertex data for drawing.
-  Array = GL_ARRAY_BUFFER as isize,
+  Array,
   /// Element Array Buffers hold indexes of what vertexes to use for drawing.
-  ElementArray = GL_ELEMENT_ARRAY_BUFFER as isize,
+  ElementArray,
+}
+impl BufferType {
+  fn gl(self) -> GLenum {
+    match self {
+      BufferType::Array => GL_ARRAY_BUFFER,
+      BufferType::ElementArray => GL_ELEMENT_ARRAY_BUFFER,
+    }
+  }
 }
 
 /// Basic wrapper for a [Buffer
 /// Object](https://www.khronos.org/opengl/wiki/Buffer_Object).
-pub struct Buffer(pub GLuint);
+pub struct Buffer(pub u32);
 impl Buffer {
   /// Makes a new vertex buffer
   pub fn new() -> Option<Self> {
@@ -62,12 +71,12 @@ impl Buffer {
 
   /// Bind this vertex buffer for the given type
   pub fn bind(&self, ty: BufferType) {
-    unsafe { glBindBuffer(ty as GLenum, self.0) }
+    unsafe { glBindBuffer(ty.gl(), self.0) }
   }
 
   /// Clear the current vertex buffer binding for the given type.
   pub fn clear_binding(ty: BufferType) {
-    unsafe { glBindBuffer(ty as GLenum, 0) }
+    unsafe { glBindBuffer(ty.gl(), 0) }
   }
 }
 
@@ -75,7 +84,7 @@ impl Buffer {
 pub fn buffer_data(ty: BufferType, data: &[u8], usage: GLenum) {
   unsafe {
     glBufferData(
-      ty as GLenum,
+      ty.gl(),
       data.len().try_into().unwrap(),
       data.as_ptr().cast(),
       usage,
@@ -84,20 +93,20 @@ pub fn buffer_data(ty: BufferType, data: &[u8], usage: GLenum) {
 }
 
 /// The types of shader object.
-pub enum ShaderType {
-  /// Vertex shaders determine the position of geometry within the screen.
-  Vertex = GL_VERTEX_SHADER as isize,
-  /// Fragment shaders determine the color output of geometry.
-  ///
-  /// Also other values, but mostly color.
-  Fragment = GL_FRAGMENT_SHADER as isize,
-
-  Compute = GL_COMPUTE_SHADER as isize,
+pub enum ShaderType { Vertex, Fragment, Compute }
+impl ShaderType {
+  fn gl(self) -> gl33::ShaderType {
+    match self {
+      ShaderType::Vertex => GL_VERTEX_SHADER,
+      ShaderType::Fragment => GL_FRAGMENT_SHADER,
+      ShaderType::Compute => GL_COMPUTE_SHADER,
+    }
+  }
 }
 
 /// A handle to a [Shader
 /// Object](https://www.khronos.org/opengl/wiki/GLSL_Object#Shader_objects)
-pub struct Shader(pub GLuint);
+pub struct Shader(pub u32);
 
 impl Shader {
   /// Makes a new shader.
@@ -107,7 +116,7 @@ impl Shader {
   /// Possibly skip the direct creation of the shader object and use
   /// [`ShaderProgram::from_vert_frag`](ShaderProgram::from_vert_frag).
   pub fn new(ty: ShaderType) -> Option<Self> {
-    let shader = unsafe { glCreateShader(ty as GLenum) };
+    let shader = unsafe { glCreateShader(ty.gl()) };
     if shader != 0 {
       Some(Self(shader))
     } else {
@@ -138,7 +147,7 @@ impl Shader {
   pub fn compile_success(&self) -> bool {
     let mut compiled = 0;
     unsafe { glGetShaderiv(self.0, GL_COMPILE_STATUS, &mut compiled) };
-    compiled == i32::from(GL_TRUE)
+    compiled == GL_TRUE.0 as i32
   }
 
   /// Gets the info log for the shader.
@@ -193,7 +202,7 @@ impl Shader {
 
 /// A handle to a [Program
 /// Object](https://www.khronos.org/opengl/wiki/GLSL_Object#Program_objects)
-pub struct ShaderProgram(pub GLuint);
+pub struct ShaderProgram(pub u32);
 impl ShaderProgram {
   /// Allocates a new program object.
   ///
@@ -223,7 +232,7 @@ impl ShaderProgram {
   pub fn link_success(&self) -> bool {
     let mut success = 0;
     unsafe { glGetProgramiv(self.0, GL_LINK_STATUS, &mut success) };
-    success == i32::from(GL_TRUE)
+    success == GL_TRUE.0 as i32
   }
 
   /// Gets the log data for this program.
@@ -287,7 +296,12 @@ impl ShaderProgram {
   }
 
   pub fn get_unif_location(&self, name: &str) -> i32 {
-    unsafe { return glGetUniformLocation(self.0, CString::new(name).unwrap().as_ptr()) }
+    unsafe {
+      glGetUniformLocation(
+        self.0,
+        CString::new(name).unwrap().as_ptr().cast(),
+      )
+    }
   }
 
 }
@@ -296,16 +310,25 @@ impl ShaderProgram {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolygonMode {
   /// Just show the points.
-  Point = GL_POINT as isize,
+  Point,
   /// Just show the lines.
-  Line = GL_LINE as isize,
+  Line,
   /// Fill in the polygons.
-  Fill = GL_FILL as isize,
+  Fill,
+}
+impl PolygonMode {
+  fn gl(self) -> GLenum {
+    match self {
+      PolygonMode::Point => GL_POINT,
+      PolygonMode::Line => GL_LINE,
+      PolygonMode::Fill => GL_FILL,
+    }
+  }
 }
 
 /// Sets the font and back polygon mode to the mode given.
 pub fn polygon_mode(mode: PolygonMode) {
-  unsafe { glPolygonMode(GL_FRONT_AND_BACK, mode as GLenum) };
+  unsafe { glPolygonMode(GL_FRONT_AND_BACK, mode.gl()) };
 }
 
 
@@ -321,16 +344,16 @@ pub fn create_gl_texture_from_img(file_path: &str) -> u32 {
     glGenTextures(1, &mut texture_id);
     
     glBindTexture(GL_TEXTURE_2D, texture_id);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT as i32);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT as i32);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.0 as i32);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.0 as i32);
     
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR as i32);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR.0 as i32);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.0 as i32);
     
     glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_RGBA8 as i32,
+        GL_RGBA8.0 as i32,
         width as i32,
         height as i32,
         0,
@@ -356,16 +379,16 @@ pub fn create_gl_texture_from_bytes(width: u32, height: u32, data: &[u8]) -> u32
       glGenTextures(1, &mut texture_id);
       glBindTexture(GL_TEXTURE_2D, texture_id);
       
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.0 as i32);
       
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.0 as i32);
       
       glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_RGBA8 as i32,
+        GL_RGBA8.0 as i32,
         width as i32,
         height as i32,
         0,
@@ -399,7 +422,7 @@ where
     pixel_data
 }
 
-pub struct ComputeProgram(pub GLuint);
+pub struct ComputeProgram(pub u32);
 
 impl ComputeProgram {
   pub fn from_source(src: &str) -> Result<Self, String> {
@@ -417,11 +440,16 @@ impl ComputeProgram {
 
   pub fn dispatch(&self, ext: &ComputeExt, x: u32, y: u32, z: u32) {
     unsafe {
-      ogl33::glUseProgram(self.0);
+      glUseProgram(self.0);
       (ext.dispatch_compute)(x, y, z);
     }
   }
   pub fn get_unif_location(&self, name: &str) -> i32 {
-    unsafe { return glGetUniformLocation(self.0, CString::new(name).unwrap().as_ptr()) }
+    unsafe {
+      glGetUniformLocation(
+        self.0,
+        CString::new(name).unwrap().as_ptr().cast(),
+      )
+    }
   }
 }

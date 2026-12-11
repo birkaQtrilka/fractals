@@ -1,11 +1,12 @@
-use ogl33::*;
+use gl33::*;
+use gl33::global_loader::*;
 use crate::compute_ext::{ComputeExt, GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT};
 use crate::learn_opengl::{ComputeProgram};
 use crate::smoke::smoke_data::{Pair, Cell};
 
 const INVALID: f32 = -100_000_000.0;
 
-fn make_ssbo(byte_len: usize) -> GLuint {
+fn make_ssbo(byte_len: usize) -> u32 {
     let mut id = 0;
     unsafe {
         glGenBuffers(1, &mut id);
@@ -29,14 +30,14 @@ pub struct GridGpu {
     velocities_dirty: bool,
     smoke_dirty: bool,
 
-    solid_map_ssbo: GLuint,
-    pressures_ssbo: GLuint,
-    rhs_ssbo: GLuint,
-    inv_total_ssbo: GLuint,
-    velocities_ssbo: GLuint,
-    temp_velocities_ssbo: GLuint,
-    smoke_ssbo: GLuint,
-    temp_smoke_ssbo: GLuint,
+    solid_map_ssbo: u32,
+    pressures_ssbo: u32,
+    rhs_ssbo: u32,
+    inv_total_ssbo: u32,
+    velocities_ssbo: u32,
+    temp_velocities_ssbo: u32,
+    smoke_ssbo: u32,
+    temp_smoke_ssbo: u32,
 
     prepare_prog: ComputeProgram,
     solve_prog: ComputeProgram,
@@ -148,7 +149,7 @@ impl GridGpu {
         self.smoke_dirty = true;
     }
 
-    fn upload<T>(ssbo: GLuint, data: &[T]) {
+    fn upload<T>(ssbo: u32, data: &[T]) {
         unsafe {
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
             glBufferSubData(
@@ -159,7 +160,7 @@ impl GridGpu {
         }
     }
 
-    fn download<T>(ssbo: GLuint, data: &mut [T]) {
+    fn download<T>(ssbo: u32, data: &mut [T]) {
         unsafe {
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
             glGetBufferSubData(

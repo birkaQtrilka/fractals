@@ -1,6 +1,7 @@
 use std::{cell::RefCell, fs, rc::Rc};
 
-use ogl33::*;
+use gl33::*;
+use gl33::global_loader::*;
 
 use crate::{Context, learn_opengl::ShaderProgram, program::Updater, smoke::grid_gpu::GridGpu};
 
@@ -39,8 +40,8 @@ impl SmokeDrawer {
       glGenTextures(1, &mut texture_id);
       glBindTexture(GL_TEXTURE_2D, texture_id);
       
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.0 as i32);
     }
 
     SmokeDrawer {
@@ -77,7 +78,7 @@ impl Updater for SmokeDrawer {
       glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_R32F as i32,
+        GL_R32F.0 as i32,
         grid_ref.width as i32,
         grid_ref.height as i32,
         0,

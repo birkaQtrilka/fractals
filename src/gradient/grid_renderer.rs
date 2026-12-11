@@ -6,35 +6,23 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
 use std::rc::Rc;
-use ogl33::{GL_CLAMP_TO_EDGE, GL_R8UI, GL_RED_INTEGER};
-use ogl33::GL_NEAREST;
-use ogl33::GL_R8;
-use ogl33::GL_RED;
-use ogl33::GL_TEXTURE_2D;
-use ogl33::GL_TEXTURE_MAG_FILTER;
-use ogl33::GL_TEXTURE_MIN_FILTER;
-use ogl33::GL_TEXTURE_WRAP_S;
-use ogl33::GL_TEXTURE_WRAP_T;
-use ogl33::GL_TEXTURE0;
-use ogl33::GL_UNPACK_ALIGNMENT;
-use ogl33::GL_UNSIGNED_BYTE;
-use ogl33::GLint;
-use ogl33::GLuint;
-use ogl33::glActiveTexture;
-use ogl33::glBindTexture;
-use ogl33::glGenTextures;
-use ogl33::glPixelStorei;
-use ogl33::glTexImage2D;
-use ogl33::glTexParameteri;
-use ogl33::glTexSubImage2D;
-use ogl33::glUniform1i;
-use ogl33::glUniform2f;
+use gl33::{GL_CLAMP_TO_EDGE, GL_R8UI, GL_RED_INTEGER};
+use gl33::GL_NEAREST;
+use gl33::GL_TEXTURE_2D;
+use gl33::GL_TEXTURE_MAG_FILTER;
+use gl33::GL_TEXTURE_MIN_FILTER;
+use gl33::GL_TEXTURE_WRAP_S;
+use gl33::GL_TEXTURE_WRAP_T;
+use gl33::GL_TEXTURE0;
+use gl33::GL_UNPACK_ALIGNMENT;
+use gl33::GL_UNSIGNED_BYTE;
+use gl33::global_loader::*;
 
 pub struct GridRenderer {
   pub size_x: f32,
   pub size_y: f32,
   pub program: ShaderProgram,
-  texture: GLuint,
+  texture: u32,
   grid: Rc<RefCell<Grid>>,
   mover: MoveData
 }
@@ -58,16 +46,16 @@ impl GridRenderer {
     unsafe {
       glGenTextures(1, &mut texture);
       glBindTexture(GL_TEXTURE_2D, texture);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST as GLint);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as GLint);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as GLint);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as GLint);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.0 as i32);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.0 as i32);
 
       glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
       glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_R8UI as GLint,
+        GL_R8UI.0 as i32,
         g.w as i32,
         g.h as i32,
         0,

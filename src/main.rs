@@ -8,11 +8,10 @@ mod flow_field;
 mod smoke;
 mod gradient;
 mod compute_ext;
+mod util;
 
 use crate::compute_ext::ComputeExt;
 use crate::gradient::gradient_runner::Gradient;
-use crate::gradient::grid::Grid;
-// use crate::flow_field::Field;
 use crate::input_handling::*;
 use crate::julia_set::JuliaSet;
 use crate::mover::MoveData;
@@ -27,7 +26,8 @@ use beryllium::events::{SDLK_1, SDLK_m};
 use beryllium::{
   video::GlSwapInterval, *,
 };
-use ogl33::*;
+use gl33::global_loader::*;
+use gl33::*;
 use learn_opengl::{
   self as learn,
   VertexArray,
@@ -51,27 +51,6 @@ pub struct Context {
   pub fps: f32,
 }
 
-fn map_range(val: f64, in_min: f64, in_max: f64, out_min: u32, out_max: u32) -> u32 {
-    let safe_val = val.max(0.000000000001);
-    let safe_in_min = in_min.max(0.000000000001);
-    let safe_in_max = in_max.max(0.000000000001);
-
-    let log_val = safe_val.log10();
-    let log_in_min = safe_in_min.log10();
-    let log_in_max = safe_in_max.log10();
-    
-    let out_min_f = out_min as f64;
-    let out_max_f = out_max as f64;
-    
-    let mapped = (log_val - log_in_min) / (log_in_max - log_in_min) * (out_max_f - out_min_f) + out_min_f;
-    
-    // let clamp_min = out_min_f.min(out_max_f);
-    // let clamp_max = out_min_f.max(out_max_f);
-    
-    // mapped.clamp(clamp_min, clamp_max).round() as u32
-    mapped.round() as u32
-}
-
 fn main() {
   let sdl = Sdl::init(init::InitFlags::EVERYTHING);
   sdl.set_gl_context_major_version(4).unwrap();
@@ -91,7 +70,7 @@ fn main() {
     .create_gl_window(win_args)
     .expect("couldn't make a window and context");
   unsafe {
-    load_gl_with(|f_name| win.get_proc_address(f_name as *const u8));
+    load_global_gl(&|f_name| win.get_proc_address(f_name));
     let _ = win.set_swap_interval(GlSwapInterval::Vsync);
   }
   let compute_extern = unsafe {
@@ -119,7 +98,7 @@ fn main() {
       0,
       3,
       GL_FLOAT,
-      GL_FALSE,
+      0,
       size_of::<Vertex>().try_into().unwrap(),
       0 as *const _,
     );
