@@ -1,4 +1,5 @@
 use crate::gradient::grid::Grid;
+use crate::learn_opengl::{create_texture_2d, update_texture_2d, GlProgram};
 use crate::mover::MoveData;
 use crate::{learn_opengl::ShaderProgram, program::Updater};
 
@@ -34,36 +35,11 @@ impl GridRenderer {
     grid: Rc<RefCell<Grid>>,
     mover: MoveData
   ) -> GridRenderer {
-    let vert_shader = fs::read_to_string("assets/shaders/screen_uv.vs")
-      .expect("Failed to read vertex shader file");
-    let frag_shader = fs::read_to_string("assets/shaders/grid.fs")
-      .expect("Failed to read fragment shader file");
-    let program = ShaderProgram::from_vert_frag(&vert_shader, &frag_shader)
-      .unwrap_or_else(|e| panic!("couldn't create program: {}", e));
+    let program = ShaderProgram::fullscreen("assets/shaders/grid.fs");
     program.use_program();
     let g = grid.borrow();
-    let mut texture= 0;
-    unsafe {
-      glGenTextures(1, &mut texture);
-      glBindTexture(GL_TEXTURE_2D, texture);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.0 as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.0 as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.0 as i32);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.0 as i32);
-
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-      glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_R8UI.0 as i32,
-        g.w as i32,
-        g.h as i32,
-        0,
-        GL_RED_INTEGER,
-        GL_UNSIGNED_BYTE,
-        std::ptr::null()
-      );
-    }
+    let texture = create_texture_2d(g.w as i32, g.h as i32,
+      GL_R8UI, GL_RED_INTEGER, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE);
     drop(g);
     GridRenderer { 
       size_x,
@@ -83,22 +59,15 @@ impl GridRenderer {
     (self.mover.pos.0 as f32, self.mover.pos.1 as f32) 
   }
 
+  pub fn cell_px(&self, grid_w: usize, grid_h: usize) -> (f32, f32) {
+    (self.size_x / self.zoom() / grid_w as f32,
+     self.size_y / self.zoom() / grid_h as f32)
+  }
+
   pub fn update_container(&self) {
-     unsafe {
-      glBindTexture(GL_TEXTURE_2D, self.texture);
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-      let g = self.grid.borrow();
-      glTexSubImage2D(
-        GL_TEXTURE_2D,
-        0,
-        0, 0,
-        g.w as i32,
-        g.h as i32,
-        GL_RED_INTEGER,
-        GL_UNSIGNED_BYTE,
-        g.container.as_ptr() as *const c_void,
-      );
-    }
+    let g = self.grid.borrow();
+    update_texture_2d(self.texture, g.w as i32, g.h as i32,
+      GL_RED_INTEGER, GL_UNSIGNED_BYTE, &g.container);
   }
 }
 
@@ -110,12 +79,12 @@ impl Updater for GridRenderer {
     unsafe {
       glActiveTexture(GL_TEXTURE0);              // pick texture unit 0
       glBindTexture(GL_TEXTURE_2D, self.texture);
-      glUniform1i(self.program.get_unif_location("grid"), 0);
-      glUniform1i(self.program.get_unif_location("width"),grid.w as i32);
-      glUniform1i(self.program.get_unif_location("height"), grid.h as i32);
-      glUniform2f(self.program.get_unif_location("grid_size"), self.size_x, self.size_y);
-      glUniform2f(self.program.get_unif_location("offset"),self.mover.pos.0 as f32, self.mover.pos.1 as f32);
-      glUniform2f(self.program.get_unif_location("scaling"),self.mover.zoom as f32, self.mover.zoom as f32);
     }
+    self.program.set_i32("grid", 0);
+    self.program.set_i32("width", grid.w as i32);
+    self.program.set_i32("height", grid.h as i32);
+    self.program.set_vec2("grid_size", self.size_x, self.size_y);
+    self.program.set_vec2("offset", self.mover.pos.0 as f32, self.mover.pos.1 as f32);
+    self.program.set_vec2("scaling", self.mover.zoom as f32, self.mover.zoom as f32);
   }
 }

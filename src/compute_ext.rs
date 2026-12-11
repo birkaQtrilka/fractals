@@ -21,6 +21,12 @@ pub struct ComputeExt {
 }
 
 impl ComputeExt {
+  pub fn dispatch_barrier(&self, x: u32, y: u32, z: u32) {
+    unsafe {
+      (self.dispatch_compute)(x, y, z);
+      (self.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
+    }
+  }
   pub unsafe fn load(get_proc: impl Fn(&str) -> *const c_void) -> Self {
     // Helper to load and verify the pointer isn't null
     let load_ptr = |name: &str| {

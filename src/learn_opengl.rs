@@ -2,8 +2,85 @@ use gl33::*;
 use gl33::global_loader::*;
 use std::os::raw::c_void;
 use std::ffi::CString;
+use std::fs;
 
 use crate::compute_ext::{ComputeExt, GL_COMPUTE_SHADER};
+
+
+pub const SCREEN_VS: &str = "assets/shaders/screen_uv.vs";
+
+pub trait GlProgram {
+  fn id(&self) -> u32;
+
+  fn bind(&self) { unsafe { glUseProgram(self.id()) } }
+
+  fn loc(&self, name: &str) -> i32 {
+    let c = CString::new(name).expect("uniform name contains NUL");
+    unsafe { glGetUniformLocation(self.id(), c.as_ptr().cast()) }
+  }
+
+  // The setters bind the program first, so they're safe to call at any time.
+  fn set_i32(&self, name: &str, v: i32)  { self.bind(); unsafe { glUniform1i(self.loc(name), v) } }
+  fn set_u32(&self, name: &str, v: u32)  { self.bind(); unsafe { glUniform1ui(self.loc(name), v) } }
+  fn set_f32(&self, name: &str, v: f32)  { self.bind(); unsafe { glUniform1f(self.loc(name), v) } }
+  fn set_vec2(&self, name: &str, x: f32, y: f32) { self.bind(); unsafe { glUniform2f(self.loc(name), x, y) } }
+  fn set_vec2_i32(&self, name: &str, x: i32, y: i32) {
+    self.bind(); unsafe { glUniform2i(self.loc(name), x, y) }
+  }
+  fn set_vec4(&self, name: &str, x: f32, y: f32, z: f32, w: f32) {
+    self.bind(); unsafe { glUniform4f(self.loc(name), x, y, z, w) }
+  }
+}
+impl GlProgram for ShaderProgram  { fn id(&self) -> u32 { self.0 } }
+impl GlProgram for ComputeProgram { fn id(&self) -> u32 { self.0 } }
+
+impl ShaderProgram {
+  /// Reads both files and builds the program; panics with the file name on failure.
+  pub fn from_files(vert_path: &str, frag_path: &str) -> Self {
+    let read = |p: &str| fs::read_to_string(p)
+      .unwrap_or_else(|e| panic!("Failed to read {p}: {e}"));
+    Self::from_vert_frag(&read(vert_path), &read(frag_path))
+      .unwrap_or_else(|e| panic!("{frag_path}: {e}"))
+  }
+
+  /// Fullscreen-triangle program with the shared vertex shader.
+  pub fn fullscreen(frag_path: &str) -> Self {
+    Self::from_files(SCREEN_VS, frag_path)
+  }
+}
+
+/// Allocates an empty 2D texture with the given filter and wrap mode.
+pub fn create_texture_2d(
+  width: i32, height: i32,
+  internal_format: GLenum, format: GLenum, ty: GLenum,
+  filter: GLenum, wrap: GLenum,
+) -> u32 {
+  let mut id = 0;
+  unsafe {
+    glGenTextures(1, &mut id);
+    glBindTexture(GL_TEXTURE_2D, id);
+    for (pname, value) in [
+      (GL_TEXTURE_MIN_FILTER, filter), (GL_TEXTURE_MAG_FILTER, filter),
+      (GL_TEXTURE_WRAP_S, wrap),       (GL_TEXTURE_WRAP_T, wrap),
+    ] {
+      glTexParameteri(GL_TEXTURE_2D, pname, value.0 as i32);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_format.0 as i32, width, height, 0,
+                 format, ty, std::ptr::null());
+  }
+  id
+}
+
+/// Uploads a full-texture update (no reallocation).
+pub fn update_texture_2d<T>(id: u32, width: i32, height: i32, format: GLenum, ty: GLenum, data: &[T]) {
+  debug_assert!(data.len() >= (width * height) as usize, "texture data too small");
+  unsafe {
+    glBindTexture(GL_TEXTURE_2D, id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, ty, data.as_ptr().cast());
+  }
+}
 
 /// Sets the color to clear to when clearing the screen.
 pub fn clear_color(r: f32, g: f32, b: f32, a: f32) {
@@ -294,16 +371,6 @@ impl ShaderProgram {
       Err(out)
     }
   }
-
-  pub fn get_unif_location(&self, name: &str) -> i32 {
-    unsafe {
-      glGetUniformLocation(
-        self.0,
-        CString::new(name).unwrap().as_ptr().cast(),
-      )
-    }
-  }
-
 }
 
 /// The polygon display modes you can set.
@@ -442,14 +509,6 @@ impl ComputeProgram {
     unsafe {
       glUseProgram(self.0);
       (ext.dispatch_compute)(x, y, z);
-    }
-  }
-  pub fn get_unif_location(&self, name: &str) -> i32 {
-    unsafe {
-      glGetUniformLocation(
-        self.0,
-        CString::new(name).unwrap().as_ptr().cast(),
-      )
     }
   }
 }

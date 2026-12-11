@@ -1,4 +1,5 @@
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Pair {
   pub top: f32,
   pub left: f32
@@ -14,6 +15,7 @@ impl Pair {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Cell{
   pub t: f32,
   pub l: f32,

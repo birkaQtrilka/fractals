@@ -210,7 +210,7 @@ fn main() {
         world_index = (world_index + 1) % worlds.len();
         worlds[world_index].on_enable();
       } else if print_fps {
-        println!("{}", frames_this_second as f32 / fps_elapsed);
+        println!("{}", ctx.fps);
       } 
     }
 

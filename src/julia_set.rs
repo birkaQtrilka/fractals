@@ -1,16 +1,14 @@
 use std::{fs::{File, OpenOptions}, io::{BufRead, BufReader, Seek, SeekFrom, Write}};
 
 use beryllium::events::{SDLK_a, SDLK_j, SDLK_k, SDLK_o, SDLK_p, SDLK_q, SDLK_s, SDLK_w};
-use gl33::global_loader::glUniform4f;
-
-use crate::{Context, input_handling::PressState, mover::MoveData, program::{Mandelbrot, Updater}};
+use crate::{Context, input_handling::PressState, learn_opengl::GlProgram, mover::MoveData, program::{Mandelbrot, Updater}};
 
 
 pub struct JuliaSet {
   base: Mandelbrot,
 
-  julia_const_location: i32,
   julia_const: (f64, f64),
+  julia_const_name: String,
   julia_const_speed: f64,
 
   saved_julia_consts: Vec<(f64, f64)>,
@@ -38,8 +36,8 @@ impl JuliaSet {
       .expect("file couldn't be created or opened");
 
     let mut set = JuliaSet {
-      julia_const_location: mandelbrot.program.get_unif_location(julia_const_name),
       julia_const: (-0.70176, -0.3842),
+      julia_const_name: julia_const_name.to_string(),
       julia_const_speed,
       saved_julia_consts: Vec::new(),
       saved_julia_const_index: 0,
@@ -54,32 +52,24 @@ impl JuliaSet {
     set
   }
 
-  pub fn save(&self, mut file: &File) {
-    file.seek(SeekFrom::End(0)).expect("could not move cursor");
-    let data = format!("{},{}\n", self.julia_const.0, self.julia_const.1);
-    file.write_all( data.as_bytes()).expect("could not write to file");
+  pub fn save(&mut self) {
+    let round = |v: f64| (v * 1e6).round() / 1e6;
+    let c = (round(self.julia_const.0), round(self.julia_const.1));
+    self.save_file.seek(SeekFrom::End(0)).expect("could not move cursor");
+    writeln!(self.save_file, "{},{}", c.0, c.1).expect("could not write to file");
+    self.saved_julia_consts.push(c);
   }
 
   pub fn read_save(mut file: &File) -> Vec<(f64, f64)> {
-    let reader = BufReader::new(file);
     file.seek(SeekFrom::Start(0)).expect("could not move cursor");
-
-    let data_list: Vec<(f64, f64)> = reader
+    BufReader::new(file)
       .lines()
-      .filter_map(|line| line.ok()) // Handle errors, skip bad lines
-      .filter(|line| !line.trim().is_empty())
+      .map_while(Result::ok)
       .filter_map(|line| {
-          let parts: Vec<&str> = line.split(',').collect();
-          if parts.len() == 2 {
-              let x = parts[0].trim().parse::<f64>().ok()?;
-              let y = parts[1].trim().parse::<f64>().ok()?;
-              Some((x, y))
-          } else {
-              None
-          }
+        let (x, y) = line.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
       })
-      .collect();
-    data_list
+      .collect()
   }
 
   pub fn check_for_save(&mut self, ctx: &Context) {
@@ -115,7 +105,7 @@ impl JuliaSet {
   }
 
   fn clamp_index(&mut self) {
-    self.saved_julia_const_index = self.saved_julia_const_index.clamp(0, self.saved_julia_consts.len()-1); 
+    self.saved_julia_const_index = self.saved_julia_const_index.clamp(0, self.saved_julia_consts.len().saturating_sub(1));
   }
   
 }
@@ -140,14 +130,10 @@ impl Updater for JuliaSet {
     let split_x = Mandelbrot::to_emulated_double(self.julia_const.0);
     let split_y = Mandelbrot::to_emulated_double(self.julia_const.1);
 
-    unsafe {
-      glUniform4f(self.julia_const_location, split_x.0, split_x.1, split_y.0, split_y.1 );
-    }
+    self.base.program.set_vec4(&self.julia_const_name, split_x.0, split_x.1, split_y.0, split_y.1);
 
     self.check_for_save(&ctx);
     
-    if input.get_key(SDLK_p).state == PressState::Down {
-      self.save( &self.save_file);
-    }
+    if input.is_key_down(SDLK_p) { self.save(); }
   }
 }

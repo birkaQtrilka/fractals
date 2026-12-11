@@ -1,7 +1,5 @@
 use std::{cell::{RefCell, RefMut}, rc::Rc};
 
-use queues::IsQueue;
-
 use crate::{Context, compute_ext::ComputeExt, input_handling::InputHandler, program::Updater, smoke::{grid_gpu::GridGpu, smoke_drawer::SmokeDrawer, smoke_interactor::GridInteractor}};
 
 pub struct Smoke {
@@ -57,9 +55,8 @@ impl Smoke {
   }
 
   pub fn apply_velocities(&self, grid: &mut RefMut<'_, GridGpu>, interactor: &mut RefMut<'_, GridInteractor>){
-    while interactor.velocity_q.size() > 0 {
-      let data = interactor.velocity_q.remove().expect("couldn't dequeue");
-      grid.set_velocities(data.i,data.t, data.l, data.b, data.r);
+    for d in interactor.velocity_q.drain(..) {
+      grid.add_velocity(d.i, d.d_top, d.d_left);
     }
 
     let w = grid.width;
@@ -96,13 +93,11 @@ impl Smoke {
     grid.upload_solid_map();
   }
   
-  pub fn apply_smoke(&self, grid: &mut RefMut<'_, GridGpu>, interactor: &mut RefMut<'_, GridInteractor>){
-    while interactor.smoke_q.size() > 0 {
-      let data = interactor.smoke_q.remove().expect("couldn't dequeue");
-      grid.set_smoke(data.i, data.t);
-    }
-    
+  pub fn apply_smoke(&self, grid: &mut GridGpu, interactor: &mut GridInteractor) {
+  for d in interactor.smoke_q.drain(..) {
+    grid.set_smoke(d.i, d.t);
   }
+}
 }
 
 impl Updater for Smoke {
@@ -115,7 +110,7 @@ impl Updater for Smoke {
   }
 
   fn update(&mut self, ctx: &Context) {
-    self.accumulator += ctx.delta_time;
+    self.accumulator = (self.accumulator + ctx.delta_time).min(self.time_step * 5.0);
 
     while self.accumulator >= self.time_step {
       {

@@ -1,19 +1,25 @@
 use gl33::*;
 use gl33::global_loader::*;
 use crate::compute_ext::{ComputeExt, GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT};
-use crate::learn_opengl::{ComputeProgram};
+use crate::learn_opengl::{ComputeProgram, GlProgram};
 use crate::smoke::smoke_data::{Pair, Cell};
 
 const INVALID: f32 = -100_000_000.0;
 
+
 fn make_ssbo(byte_len: usize) -> u32 {
-    let mut id = 0;
-    unsafe {
-        glGenBuffers(1, &mut id);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, byte_len as isize, std::ptr::null(), GL_DYNAMIC_DRAW);
-    }
-    id
+  let zeros = vec![0u8; byte_len]; // defined contents instead of garbage
+  let mut id = 0;
+  unsafe {
+    glGenBuffers(1, &mut id);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, byte_len as isize, zeros.as_ptr().cast(), GL_DYNAMIC_DRAW);
+  }
+  id
+}
+
+fn bind_ssbo(binding: u32, ssbo: u32) {
+  unsafe { glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, ssbo) }
 }
 
 pub struct GridGpu {
@@ -56,7 +62,7 @@ impl GridGpu {
 
         let mut velocities = vec![Pair::new(0.0, 0.0); vel_size];
         let smoke = vec![0.0_f32; size];
-        let mut solid_map = vec![false; size];
+        let solid_map = vec![false; size];
 
         // Init Boundary Condition
         for i in 0..size {
@@ -95,9 +101,32 @@ impl GridGpu {
             group_x: (width as u32 + 7) / 8,
             group_y: (height as u32 + 7) / 8,
         };
-
+        grid.init_uniforms();
         grid.init_solid_map();
         grid
+    }
+
+    fn init_uniforms(&self) {
+      let (w, h) = (self.width as i32, self.height as i32);
+      for p in [&self.prepare_prog, &self.solve_prog, &self.update_vel_prog,
+                &self.advect_vel_prog, &self.advect_smoke_prog] {
+        p.set_i32("width", w);
+        p.set_i32("height", h);
+      }
+      self.prepare_prog.set_f32("ady", self.density * self.cell_size / self.time_step);
+      self.update_vel_prog.set_f32("k", self.time_step / (self.cell_size * self.density));
+      for p in [&self.advect_vel_prog, &self.advect_smoke_prog] {
+        p.set_f32("cell_size", self.cell_size);
+        p.set_f32("time_step", self.time_step);
+      }
+    }
+
+    /// Each cell owns its top and left face, so a brush adds to each face exactly once.
+    pub fn add_velocity(&mut self, i: usize, d_top: f32, d_left: f32) {
+      let vi = i + i / self.width;
+      self.velocities[vi].top += d_top;
+      self.velocities[vi].left += d_left;
+      self.velocities_dirty = true;
     }
 
     fn init_solid_map(&mut self) {
@@ -172,84 +201,55 @@ impl GridGpu {
     }
 
     pub fn step(&mut self, ext: &ComputeExt, pressure_iterations: u32) {
-        if self.velocities_dirty {
-            Self::upload(self.velocities_ssbo, &self.velocities);
-            self.velocities_dirty = false;
+      if self.velocities_dirty {
+        Self::upload(self.velocities_ssbo, &self.velocities);
+        self.velocities_dirty = false;
+      }
+      if self.smoke_dirty {
+        Self::upload(self.smoke_ssbo, &self.smoke);
+        self.smoke_dirty = false;
+      }
+      let (gx, gy) = (self.group_x, self.group_y);
+    
+      bind_ssbo(0, self.solid_map_ssbo);
+      bind_ssbo(1, self.pressures_ssbo);
+      bind_ssbo(2, self.rhs_ssbo);
+      bind_ssbo(3, self.inv_total_ssbo);
+      bind_ssbo(4, self.velocities_ssbo);
+    
+      // 1. divergence / solver coefficients
+      self.prepare_prog.bind();
+      ext.dispatch_barrier(gx, gy, 1);
+    
+      // 2. red-black pressure solve
+      self.solve_prog.bind();
+      let parity_loc = self.solve_prog.loc("parity");
+      for _ in 0..pressure_iterations {
+        for parity in 0..=1 {
+          unsafe { glUniform1i(parity_loc, parity) };
+          ext.dispatch_barrier(gx, gy, 1);
         }
-        if self.smoke_dirty {
-            Self::upload(self.smoke_ssbo, &self.smoke);
-            self.smoke_dirty = false;
-        }
-
-        unsafe {
-            // Bind all shared static SSBOs initially
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, self.solid_map_ssbo);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, self.pressures_ssbo);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, self.rhs_ssbo);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, self.inv_total_ssbo);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, self.velocities_ssbo);
-
-            // 1. Prepare Cycle Data
-            glUseProgram(self.prepare_prog.0);
-            let ady = self.density * self.cell_size / self.time_step;
-            glUniform1i(self.prepare_prog.get_unif_location("width"), self.width as i32);
-            glUniform1i(self.prepare_prog.get_unif_location("height"), self.height as i32);
-            glUniform1f(self.prepare_prog.get_unif_location("ady"), ady);
-            (ext.dispatch_compute)(self.group_x, self.group_y, 1);
-            (ext.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
-
-            // 2. Solve Pressure (Red-Black iterations)
-            glUseProgram(self.solve_prog.0);
-            glUniform1i(self.solve_prog.get_unif_location("width"), self.width as i32);
-            glUniform1i(self.solve_prog.get_unif_location("height"), self.height as i32);
-            let parity_loc = self.solve_prog.get_unif_location("parity");
-            for _ in 0..pressure_iterations {
-                for parity in 0..=1 {
-                    glUniform1i(parity_loc, parity);
-                    (ext.dispatch_compute)(self.group_x, self.group_y, 1);
-                    (ext.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
-                }
-            }
-
-            // 3. Update Velocities
-            glUseProgram(self.update_vel_prog.0);
-            let k = self.time_step / (self.cell_size * self.density);
-            glUniform1i(self.update_vel_prog.get_unif_location("width"), self.width as i32);
-            glUniform1i(self.update_vel_prog.get_unif_location("height"), self.height as i32);
-            glUniform1f(self.update_vel_prog.get_unif_location("k"), k);
-            (ext.dispatch_compute)(self.group_x, self.group_y, 1);
-            (ext.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
-
-            // 4. Advect Velocities
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.temp_velocities_ssbo);
-            glUseProgram(self.advect_vel_prog.0);
-            glUniform1i(self.advect_vel_prog.get_unif_location("width"), self.width as i32);
-            glUniform1i(self.advect_vel_prog.get_unif_location("height"), self.height as i32);
-            glUniform1f(self.advect_vel_prog.get_unif_location("cell_size"), self.cell_size);
-            glUniform1f(self.advect_vel_prog.get_unif_location("time_step"), self.time_step);
-            (ext.dispatch_compute)(self.group_x, self.group_y, 1);
-            (ext.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
-            
-            // Ping-pong buffer binding references internally to avoid copying memory!
-            std::mem::swap(&mut self.velocities_ssbo, &mut self.temp_velocities_ssbo);
-
-            // 5. Advect Smoke
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, self.velocities_ssbo); // Rebind freshly updated velocities
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, self.smoke_ssbo);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.temp_smoke_ssbo);
-            glUseProgram(self.advect_smoke_prog.0);
-            glUniform1i(self.advect_smoke_prog.get_unif_location("width"), self.width as i32);
-            glUniform1i(self.advect_smoke_prog.get_unif_location("height"), self.height as i32);
-            glUniform1f(self.advect_smoke_prog.get_unif_location("cell_size"), self.cell_size);
-            glUniform1f(self.advect_smoke_prog.get_unif_location("time_step"), self.time_step);
-            (ext.dispatch_compute)(self.group_x, self.group_y, 1);
-            (ext.memory_barrier)(GL_SHADER_STORAGE_BARRIER_BIT);
-
-            std::mem::swap(&mut self.smoke_ssbo, &mut self.temp_smoke_ssbo);
-        }
-
-        // Pull results back down for the Interactor/Drawer
-        Self::download(self.velocities_ssbo, &mut self.velocities);
-        Self::download(self.smoke_ssbo, &mut self.smoke);
+      }
+    
+      // 3. pressure -> velocity
+      self.update_vel_prog.bind();
+      ext.dispatch_barrier(gx, gy, 1);
+    
+      // 4. advect velocities (ping-pong)
+      bind_ssbo(5, self.temp_velocities_ssbo);
+      self.advect_vel_prog.bind();
+      ext.dispatch_barrier(gx, gy, 1);
+      std::mem::swap(&mut self.velocities_ssbo, &mut self.temp_velocities_ssbo);
+    
+      // 5. advect smoke (ping-pong)
+      bind_ssbo(4, self.velocities_ssbo);
+      bind_ssbo(6, self.smoke_ssbo);
+      bind_ssbo(7, self.temp_smoke_ssbo);
+      self.advect_smoke_prog.bind();
+      ext.dispatch_barrier(gx, gy, 1);
+      std::mem::swap(&mut self.smoke_ssbo, &mut self.temp_smoke_ssbo);
+    
+      Self::download(self.velocities_ssbo, &mut self.velocities);
+      Self::download(self.smoke_ssbo, &mut self.smoke);
     }
 }

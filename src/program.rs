@@ -1,7 +1,7 @@
 use std::{fs};
 
 use gl33::global_loader::*;
-use crate::{Context, learn_opengl::ShaderProgram, mover::MoveData};
+use crate::{Context, learn_opengl::{GlProgram, ShaderProgram}, mover::MoveData};
 use crate::util::log_map_range;
 
 pub trait Updater {
@@ -12,9 +12,8 @@ pub trait Updater {
 
 pub struct Mandelbrot {
   mover: MoveData,
-  zoom_location: i32,
-  pos_location: i32,
-  max_iterations_location: i32,
+  zoom_name: String,
+  pos_name: String,
   pub program: ShaderProgram,
 }
 
@@ -26,18 +25,13 @@ impl Mandelbrot {
     frag_path: &str,
   ) -> Mandelbrot 
     {
-    let vert_shader = fs::read_to_string("assets/shaders/screen_uv.vs")
-      .expect("Failed to read vertex shader file");
-    let frag_shader = fs::read_to_string(frag_path)
-      .expect("Failed to read fragment shader file");
-    let program = ShaderProgram::from_vert_frag(&vert_shader, &frag_shader).expect("couldn't create program");
+    let program = ShaderProgram::fullscreen(frag_path);
     program.use_program();
 
     Mandelbrot {
       mover,
-      zoom_location:           program.get_unif_location(zoom_name),
-      pos_location:            program.get_unif_location(pos_name),
-      max_iterations_location: program.get_unif_location("max_iterations"),
+      zoom_name: zoom_name.to_string(),
+      pos_name: pos_name.to_string(),
       program,
     }
   }
@@ -56,14 +50,12 @@ impl Updater for Mandelbrot {
     // Process all currently pressed keys
     self.mover.update(ctx);
 
-    unsafe {
-      let split_zoom = Self::to_emulated_double(self.mover.zoom);
-      let split_x = Self::to_emulated_double(self.mover.pos.0);
-      let split_y = Self::to_emulated_double(self.mover.pos.1);
-      let new_val = log_map_range(self.mover.zoom, 1e-15, 1.0, 600, 20);
-      glUniform2f(self.zoom_location, split_zoom.0, split_zoom.1);
-      glUniform4f(self.pos_location, split_x.0, split_x.1,split_y.0, split_y.1 );
-      glUniform1ui(self.max_iterations_location, new_val );
-    }
+    let split_zoom = Self::to_emulated_double(self.mover.zoom);
+    let split_x = Self::to_emulated_double(self.mover.pos.0);
+    let split_y = Self::to_emulated_double(self.mover.pos.1);
+    let new_val = log_map_range(self.mover.zoom, 1e-15, 1.0, 600, 20);
+    self.program.set_vec2(&self.zoom_name, split_zoom.0, split_zoom.1);
+    self.program.set_vec4(&self.pos_name, split_x.0, split_x.1, split_y.0, split_y.1);
+    self.program.set_u32("max_iterations", new_val);
   }
 }

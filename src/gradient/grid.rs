@@ -1,6 +1,7 @@
 use rand;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use crate::util::dist;
 
 pub struct Grid {
   pub w: usize,
@@ -38,10 +39,9 @@ impl Grid {
     for i in 0..size {
       let x = (i % w) as f32;
       let y = (i / w) as f32;
-      let dist = Grid::dist(x, y, mid_x, mid_y);
+      let dist = dist((x, y), (mid_x, mid_y));
 
-      let mut chance = (1.0 - (dist / radius)).max(0.1);
-      chance = Grid::ease(chance);
+      let chance = (1.0 - (dist / radius)).max(0.1);
       let toss = rand::random_bool(chance as f64);
       if toss { self.container[i] = 0; }
       else { self.container[i] = 255; }
@@ -54,14 +54,6 @@ impl Grid {
         self.burn(i);
       }
     }
-  }
-
-  fn ease(t: f32) -> f32 {
-    t
-  }
-
-  fn dist(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    ((x1 - x2).powf(2.0) + (y1 - y2).powf(2.0)).sqrt()
   }
 
   pub fn spread_fire(&mut self) {

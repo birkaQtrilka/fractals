@@ -1,6 +1,37 @@
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use beryllium::events::{Event, SDL_Keycode, SDLK_ESCAPE};
+
+pub trait MouseListener {
+  fn on_mouse_down(&mut self, _e: &MouseEventData) {}
+  fn on_mouse_up(&mut self, _e: &MouseEventData) {}
+  fn on_mouse_move(&mut self, _e: &MouseEventData) {}
+}
+
+#[derive(Default)]
+pub struct MouseSubs {
+  down: Option<MouseSubscription>,
+  up: Option<MouseSubscription>,
+  mv: Option<MouseSubscription>,
+}
+
+impl MouseSubs {
+  pub fn attach<T: MouseListener + 'static>(target: &Rc<RefCell<T>>, input: &mut InputHandler) -> Self {
+    let t = Rc::clone(target);
+    let down = input.on_mouse_down(move |e| t.borrow_mut().on_mouse_down(e));
+    let t = Rc::clone(target);
+    let up = input.on_mouse_up(move |e| t.borrow_mut().on_mouse_up(e));
+    let t = Rc::clone(target);
+    let mv = input.on_mouse_move(move |e| t.borrow_mut().on_mouse_move(e));
+    Self { down: Some(down), up: Some(up), mv: Some(mv) }
+  }
+
+  pub fn detach(&mut self, input: &mut InputHandler) {
+    for s in [self.down.take(), self.up.take(), self.mv.take()].into_iter().flatten() {
+      input.unsubscribe_mouse(s);
+    }
+  }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MouseButton {

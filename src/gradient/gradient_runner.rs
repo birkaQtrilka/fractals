@@ -1,7 +1,5 @@
 use std::{cell::RefCell, rc::Rc};
 
-use queues::IsQueue;
-
 use crate::{gradient::{grid::Grid, grid_interactor::GridInteractor, grid_renderer::GridRenderer}, input_handling::InputHandler, mover::MoveData, program::Updater};
 
 pub struct Gradient {
@@ -51,27 +49,22 @@ impl Updater for Gradient {
     let mut grid_rend = self.grid_renderer.borrow_mut();
     grid_rend.update(ctx);
 
-    if self.tick_duration <= 0.0 {
+    let ticks = if self.tick_duration <= 0.0 {
+      1
+    } else {
+      self.remaining_time -= ctx.delta_time.min(0.1);
+      let mut n = 0;
+      while self.remaining_time <= 0.0 && n < 1000 {
+        self.remaining_time += self.tick_duration;
+        n += 1;
+      }
+      n
+    };
+
+    for _ in 0..ticks {
       self.grid.borrow_mut().spread_fire();
-      grid_rend.update_container();
-      return;
     }
-
-    self.remaining_time -= ctx.delta_time.min(0.1);
-
-    let mut ticked = false;
-    let mut ticks = 0;
-    let max_ticks_per_frame = 1000;
-
-    while self.remaining_time <= 0.0 && ticks < max_ticks_per_frame {
-      self.grid.borrow_mut().spread_fire();
-      self.remaining_time += self.tick_duration;
-      ticks += 1;
-      ticked = true;
-    }
-
-    // Upload to GPU once per frame after all ticks for this frame are done
-    if ticked {
+    if ticks > 0 {
       grid_rend.update_container();
     }
   }
