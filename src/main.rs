@@ -40,6 +40,10 @@ use learn_opengl::{
 const WINDOW_TITLE: &str = "Fractals";
 type Vertex = [f32; 3];
 
+fn random_in_range(min: f32, max: f32) -> f32 {
+  min + rand::random::<f32>() * (max - min)
+}
+
 const VERTICES: [Vertex; 3] =
   [[-1.0, -1.0, 0.0], [-1.0, 3.0, 0.0], [3.0, -1.0, 0.0]];
 
@@ -227,14 +231,27 @@ fn main() {
           inp.is_key_down(SDLK_2))
         };
       if toggle_crt { crt_worlds[world_index] = !crt_worlds[world_index]; }
-      if flick {crt.trigger_flicker_with(0.2,10.0);}
+      if flick {
+        crt.trigger_flicker_with(0.5,1.0);
+        crt.trigger_glitch_with(
+          random_in_range(0.2, 0.8),
+          random_in_range(1.0, 10.0),
+          random_in_range(0.35, 0.85),
+        );
+      }
       if change_params { params_indx = (params_indx + 1) % crt_params.len(); crt.params = crt_params[params_indx]}
       if switch_world {
         worlds[world_index].on_disable();
         world_index = (world_index + 1) % worlds.len();
         worlds[world_index].on_enable();
         let use_crt = crt_worlds[world_index];
-        if use_crt {crt.trigger_flicker();}
+        if use_crt {
+          crt.trigger_flicker();
+          crt.trigger_glitch_with(
+          random_in_range(0.6, 1.2),
+          random_in_range(0.4, 1.0),
+          random_in_range(0.05, 0.85),
+        );        }
       } else if print_fps {
         println!("{}", ctx.fps);
       } 

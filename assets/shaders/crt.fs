@@ -22,8 +22,33 @@ uniform float brightness;
 uniform float mono;
 uniform vec3  tint;
 
+uniform float glitch_pos;
+uniform float glitch_width;
+uniform float glitch_strength;
+
 const float PI = 3.14159265359;
 
+vec2 apply_glitch_band(vec2 uv, out float band_mask) {
+  band_mask = 0.0;
+  if (glitch_strength <= 0.001) return uv;
+
+  // Soft vertical band with slightly jagged top/bottom edges
+  float t_step = floor(time * 42.0);
+  float edge_jitter = (fract(sin(floor(uv.y * 220.0) * 91.7 + t_step * 17.3) * 43758.5453) - 0.5) * 0.015;
+  float dist = abs(uv.y - glitch_pos + edge_jitter);
+  band_mask = smoothstep(glitch_width, 0.0, dist);
+
+  // Mix coarse chunks + fine scanline teeth for a jagged tear
+  float row_coarse = floor(uv.y * 110.0);
+  float row_fine   = floor(uv.y * 340.0);
+  float n_coarse   = fract(sin(row_coarse * 127.1 + t_step * 311.7) * 43758.5453) * 2.0 - 1.0;
+  float n_fine     = fract(sin(row_fine   * 269.5 + t_step * 183.3) * 24634.6345) * 2.0 - 1.0;
+  float wave       = sin(uv.y * 80.0 + time * 35.0) * 0.3;
+
+  float teeth = (n_coarse * 0.6 + n_fine * 0.4 + wave) * (band_mask * band_mask);
+  uv.x += teeth * 0.055 * glitch_strength;
+  return uv;
+}
 // Barrel distortion. Keep in sync with CrtEffect::warp_uv in crt.rs.
 vec2 warp(vec2 uv) {
   vec2 p = uv * 2.0 - 1.0;
@@ -49,7 +74,8 @@ vec3 sample_scene(vec2 uv) {
 void main() {
   vec2 screen_uv = gl_FragCoord.xy / resolution;
   vec2 uv = warp(screen_uv);
-
+  float glitch_band = 0.0;
+  uv = apply_glitch_band(uv, glitch_band);
   // Black outside the curved screen, with a slightly soft edge.
   vec2 inside = smoothstep(vec2(0.0), vec2(0.004), uv)
               * smoothstep(vec2(0.0), vec2(0.004), 1.0 - uv);
@@ -95,6 +121,8 @@ void main() {
   // Flicker + grain
   col *= 1.0 + flicker * sin(time * 110.0);
   col += (hash(gl_FragCoord.xy + fract(time) * 100.0) - 0.5) * noise_amount;
+
+  col += glitch_band * 0.12 * glitch_strength;
 
   FragColor = vec4(col * mask, 1.0);
 }

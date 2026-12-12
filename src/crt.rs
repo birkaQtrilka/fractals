@@ -188,6 +188,95 @@ impl FlickerBurst {
   }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GlitchSample {
+  pub pos: f32,
+  pub width: f32,
+  pub strength: f32,
+}
+
+impl Default for GlitchSample {
+  fn default() -> Self {
+    Self { pos: 0.5, width: 0.1, strength: 0.0 }
+  }
+}
+
+/// Self-contained moving jagged scan-band effect (VHS / hologram glitch).
+#[derive(Clone, Copy, Debug)]
+pub struct GlitchBand {
+  pub duration: f32,
+  pub intensity: f32,
+  pub width: f32,
+  /// Normalized UV y where the band starts (1.0 = top, 0.0 = bottom in standard GL UVs).
+  pub start_y: f32,
+  /// Normalized UV y where the band ends.
+  pub end_y: f32,
+  active: bool,
+  start_time: Option<f32>,
+}
+
+impl GlitchBand {
+  pub fn new(duration: f32, intensity: f32, width: f32, start_y: f32, end_y: f32) -> Self {
+    Self {
+      duration,
+      intensity,
+      width,
+      start_y,
+      end_y,
+      active: false,
+      start_time: None,
+    }
+  }
+
+  /// Start (or restart) the moving glitch band.
+  pub fn trigger(&mut self) {
+    self.active = true;
+    self.start_time = None;
+  }
+
+  /// Start (or restart) with custom duration, intensity, and starting position.
+  pub fn trigger_with(&mut self, duration: f32, intensity: f32, start_y: f32) {
+    self.duration = duration;
+    self.intensity = intensity;
+    self.start_y = start_y;
+    self.trigger();
+  }
+
+  pub fn is_active(&self) -> bool {
+    self.active
+  }
+
+  pub fn sample(&mut self, time: f32) -> GlitchSample {
+    if !self.active || self.duration <= 0.0 {
+      self.active = false;
+      return GlitchSample::default();
+    }
+
+    let start = *self.start_time.get_or_insert(time);
+    let elapsed = (time - start).max(0.0);
+    if elapsed >= self.duration {
+      self.active = false;
+      self.start_time = None;
+      return GlitchSample::default();
+    }
+
+    let t = elapsed / self.duration;
+    let fade_in = (t / 0.1).clamp(0.0, 1.0);
+    let fade_out = ((1.0 - t) / 0.35).clamp(0.0, 1.0);
+    let envelope = fade_in * fade_out;
+
+    // Subtle electrical flutter while travelling downward
+    let pulse = 0.8 + 0.2 * (elapsed * 45.0).sin();
+    let pos = self.start_y + (self.end_y - self.start_y) * t;
+
+    GlitchSample {
+      pos,
+      width: self.width,
+      strength: self.intensity * envelope * pulse,
+    }
+  }
+}
+
 pub struct CrtEffect {
   fbo: u32,
   scene_tex: u32,
@@ -197,6 +286,7 @@ pub struct CrtEffect {
   /// Tweak these at any time, they're uploaded every frame.
   pub params: CrtParams,
   pub flicker_burst: FlickerBurst,
+  pub glitch_band: GlitchBand,
 }
 
 impl CrtEffect {
@@ -224,6 +314,10 @@ impl CrtEffect {
 
     let flicker_burst = FlickerBurst::new(0.65, 1.0);
 
+    // Moves gently from upper screen (0.85) downward (0.35) over 0.7s.
+    // (If your crt.fs flips uv.y, swap start_y/end_y to 0.15 and 0.65.)
+    let mut glitch_band = GlitchBand::new(0.7, 1.0, 0.09, 0.85, 0.35);
+    glitch_band.trigger();
 
     Self {
       fbo,
@@ -233,10 +327,11 @@ impl CrtEffect {
       program,
       params: CrtParams::default(),
       flicker_burst,
+      glitch_band,
     }
   }
 
-  /// Trigger the flicker burst at any time (e.g. on key press or CRT toggle).
+  /// Trigger the flicker burst at any time.
   pub fn trigger_flicker(&mut self) {
     self.flicker_burst.trigger();
   }
@@ -244,6 +339,16 @@ impl CrtEffect {
   /// Trigger the flicker burst with a custom duration (seconds) and intensity.
   pub fn trigger_flicker_with(&mut self, duration: f32, intensity: f32) {
     self.flicker_burst.trigger_with(duration, intensity);
+  }
+
+  /// Trigger the jagged glitch band at any time (e.g. on key press).
+  pub fn trigger_glitch(&mut self) {
+    self.glitch_band.trigger();
+  }
+
+  /// Trigger the jagged glitch band with custom duration, intensity, and start position.
+  pub fn trigger_glitch_with(&mut self, duration: f32, intensity: f32, start_y: f32) {
+    self.glitch_band.trigger_with(duration, intensity, start_y);
   }
 
   /// Redirect all following draw calls into the offscreen texture.
@@ -257,6 +362,7 @@ impl CrtEffect {
   /// Switch back to the screen and draw the offscreen texture through the CRT shader.
   pub fn end(&mut self, time: f32) {
     let f = self.flicker_burst.sample(time);
+    let g = self.glitch_band.sample(time);
     let p = &self.params;
     let prog = &self.program;
 
@@ -282,6 +388,10 @@ impl CrtEffect {
     prog.set_f32("brightness", p.brightness * f.brightness_mult);
     prog.set_f32("mono", p.mono);
     prog.set_vec3("tint", p.tint[0], p.tint[1], p.tint[2]);
+
+    prog.set_f32("glitch_pos", g.pos);
+    prog.set_f32("glitch_width", g.width);
+    prog.set_f32("glitch_strength", g.strength);
 
     unsafe {
       glDrawArrays(GL_TRIANGLES, 0, 3);
