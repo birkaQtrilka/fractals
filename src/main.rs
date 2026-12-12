@@ -9,7 +9,9 @@ mod smoke;
 mod gradient;
 mod compute_ext;
 mod util;
+mod crt;
 
+use crate::crt::{CrtEffect, CrtParams};
 use crate::compute_ext::ComputeExt;
 use crate::gradient::gradient_runner::Gradient;
 use crate::input_handling::*;
@@ -22,7 +24,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use beryllium::events::{SDLK_1, SDLK_m};
+use beryllium::events::{SDLK_1, SDLK_c, SDLK_l, SDLK_m};
 use beryllium::{
   video::GlSwapInterval, *,
 };
@@ -125,6 +127,13 @@ fn main() {
     (vp[2] as f64 - grid_size.0 as f64 / init_zoom) / 2.0,
     (vp[3] as f64 - grid_size.1 as f64 / init_zoom) / 2.0,
   );
+
+  let mut crt = CrtEffect::new(vp[2], vp[3]);
+  crt.params = CrtParams::amber_terminal();
+  crt.params = CrtParams::green_terminal();
+  crt.params = CrtParams::my_experiment();
+  
+  let mut crt_worlds = vec![true, false, false, false];
   let mut worlds: Vec<Box<dyn Updater>> = vec![
     Box::new(Gradient::new(
       300, 
@@ -200,23 +209,33 @@ fn main() {
 
     worlds[world_index].update(&ctx);
     {
-      let (switch_world, print_fps) = {
+      let (switch_world, print_fps, toggle_crt, flick) = {
         let inp = ctx.input_handler.borrow();
-        (inp.is_key_down(SDLK_1), inp.is_key_down(SDLK_m))
-      }; // borrow dropped here
-
+          (inp.is_key_down(SDLK_1), 
+          inp.is_key_down(SDLK_m), 
+          inp.is_key_down(SDLK_c), 
+          inp.is_key_down(SDLK_l))
+        };
+      if toggle_crt { crt_worlds[world_index] = !crt_worlds[world_index]; }
+      if flick {crt.trigger_flicker_with(0.2,10.0);}
       if switch_world {
         worlds[world_index].on_disable();
+        
         world_index = (world_index + 1) % worlds.len();
         worlds[world_index].on_enable();
+        let use_crt = crt_worlds[world_index];
+        if use_crt {crt.trigger_flicker();}
       } else if print_fps {
         println!("{}", ctx.fps);
       } 
     }
+    let use_crt = crt_worlds[world_index];
 
     unsafe {
+      if use_crt { crt.begin(); }
       glClear(GL_COLOR_BUFFER_BIT);
       glDrawArrays(GL_TRIANGLES, 0, 3);
+      if use_crt { crt.end(ctx.time); }
       win.swap_window();
     }
   }

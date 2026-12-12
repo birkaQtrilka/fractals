@@ -30,6 +30,7 @@ pub trait GlProgram {
   fn set_vec4(&self, name: &str, x: f32, y: f32, z: f32, w: f32) {
     self.bind(); unsafe { glUniform4f(self.loc(name), x, y, z, w) }
   }
+  fn set_vec3(&self, name: &str, x: f32, y: f32, z: f32) { self.bind(); unsafe { glUniform3f(self.loc(name), x, y, z) } }
 }
 impl GlProgram for ShaderProgram  { fn id(&self) -> u32 { self.0 } }
 impl GlProgram for ComputeProgram { fn id(&self) -> u32 { self.0 } }
