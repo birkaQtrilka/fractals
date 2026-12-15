@@ -15,7 +15,6 @@ mod disco;
 use crate::crt::{CrtEffect, CrtParams};
 use crate::compute_ext::ComputeExt;
 use crate::disco::disco::DiscoScene;
-use crate::flow_field::Field;
 use crate::gradient::gradient_runner::Gradient;
 use crate::input_handling::*;
 use crate::julia_set::JuliaSet;

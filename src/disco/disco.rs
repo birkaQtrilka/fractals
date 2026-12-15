@@ -1,8 +1,12 @@
 use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use gl33::global_loader::*;
 use gl33::*;
+use serde::{Deserialize, Serialize};
 
+use crate::disco::disco_lights::DiscoLightAnimator;
 use crate::learn_opengl::{
   create_texture_2d, create_texture_3d_r8, GlProgram, ShaderProgram, SCREEN_VS,
 };
@@ -15,6 +19,8 @@ const NOISE_TEX_SIZE: usize = 32;
 /// Lattice cells across the noise texture; matches `q * 0.125` in disco.fs.
 const NOISE_PERIOD: i32 = 8;
 const FRAG_PATH: &str = "assets/shaders/disco/disco.fs";
+const LIGHTS_PATH: &str = "assets/disco_lights.json";
+const LIGHTS_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
   let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
@@ -136,6 +142,19 @@ fn current_viewport() -> [i32; 4] {
   vp
 }
 
+fn load_lights_from_file(path: &str) -> Result<Vec<SpotLight>, String> {
+  let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+  let lights: Vec<SpotLight> =
+    serde_json::from_str(&raw).map_err(|e| format!("Failed to parse {path}: {e}"))?;
+  if lights.len() > MAX_LIGHTS {
+    eprintln!(
+      "Warning: {path} has {} lights, only the first {MAX_LIGHTS} will be used",
+      lights.len()
+    );
+  }
+  Ok(lights)
+}
+
 struct LightUniforms {
   pos: i32,
   dir: i32,
@@ -217,7 +236,8 @@ impl Uniforms {
 }
 
 /// A spotlight that shines from `pos` towards `target`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpotLight {
   pub pos: [f32; 3],
   pub target: [f32; 3],
@@ -231,27 +251,38 @@ pub struct SpotLight {
   pub falloff: f32,
 }
 
-impl SpotLight {
-  /// Spotlight aimed at the ball (the origin) with sensible defaults.
-  pub fn new(pos: [f32; 3], color: [f32; 3], intensity: f32) -> Self {
+impl Default for SpotLight {
+  fn default() -> Self {
     Self {
-      pos,
+      pos: [0.0, 3.0, 0.0],
       target: [0.0, 0.0, 0.0],
-      color,
-      intensity,
+      color: [1.0, 1.0, 1.0],
+      intensity: 4.0,
       cone_angle: 0.28,
       softness: 0.35,
       falloff: 0.02,
     }
   }
+}
 
-  pub fn new_with_target(pos: [f32; 3], color: [f32; 3], intensity: f32, target: [f32; 3], ) -> Self {
+impl SpotLight {
+  /// Spotlight aimed at the ball (the origin) with sensible defaults.
+  pub fn new(pos: [f32; 3], color: [f32; 3], intensity: f32) -> Self {
+    Self {
+      pos,
+      color,
+      intensity,
+      ..Default::default()
+    }
+  }
+
+  pub fn new_with_target(pos: [f32; 3], color: [f32; 3], intensity: f32, target: [f32; 3]) -> Self {
     let mut s = Self::new(pos, color, intensity);
     s.target = target;
     s
   }
 
-  fn dir(&self) -> [f32; 3] {
+  pub fn dir(&self) -> [f32; 3] {
     normalize([
       self.target[0] - self.pos[0],
       self.target[1] - self.pos[1],
@@ -261,7 +292,7 @@ impl SpotLight {
 
   /// (direction light -> ball centre, whether the cone can reach the ball).
   /// This used to be recomputed for every pixel in the shader.
-  fn ball_info(&self, ball_radius: f32) -> ([f32; 3], bool) {
+  pub fn ball_info(&self, ball_radius: f32) -> ([f32; 3], bool) {
     let to_ball = [-self.pos[0], -self.pos[1], -self.pos[2]];
     let d = dot(to_ball, to_ball).sqrt().max(1e-4);
     let inc = [to_ball[0] / d, to_ball[1] / d, to_ball[2] / d];
@@ -333,6 +364,8 @@ pub struct DiscoScene {
   target: VolumeTarget,
   pub noise_tex: u32,
   pub lights: Vec<SpotLight>,
+  pub light_animator: DiscoLightAnimator,
+  last_light_reload: Instant,
 
   /// Resolution of the haze pass relative to the window (0.5 = a quarter of the pixels).
   pub volume_scale: f32,
@@ -384,17 +417,32 @@ impl DiscoScene {
     sweep_left.cone_angle = 0.12;
     sweep_left.softness = 0.25;
 
-    let lights = vec![
-      // warm orange from the left
-      SpotLight {target: [-4.0, 2.5, 1.0], cone_angle: 0.12 ,..SpotLight::new([4.8, 0.4, -2.0], [1.00, 0.52, 0.10], 4.0)},
-      // amber / gold from the right
-      // SpotLight::new([3.6, 1.6, -3.0], [1.00, 0.68, 0.15], 6.0),
-      // violet from above, in front (off-screen)
-      // SpotLight::new([0.6, 4.6, 2.0], [0.55, 0.25, 1.00], 5.0),
-      sweep_left, // disabled for testing
+    let default_lights = vec![
+      SpotLight {
+        target: [-4.0, 2.5, 1.0],
+        cone_angle: 0.12,
+        ..SpotLight::new([4.8, 0.4, -2.0], [1.00, 0.52, 0.10], 4.0)
+      },
+      sweep_left,
     ];
-    let _ = sweep_left;
 
+    let lights = if Path::new(LIGHTS_PATH).exists() {
+      match load_lights_from_file(LIGHTS_PATH) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+          eprintln!("{err} (using default lights)");
+          default_lights
+        }
+      }
+    } else {
+      if let Ok(json) = serde_json::to_string_pretty(&default_lights) {
+        if let Err(err) = fs::write(LIGHTS_PATH, json) {
+          eprintln!("Failed to write default lights to {LIGHTS_PATH}: {err}");
+        }
+      }
+      default_lights
+    };
+    let cam_p = [2.9, 0.7, 10.0];
     let mut scene = Self {
       program,
       volume_program,
@@ -403,11 +451,13 @@ impl DiscoScene {
       target,
       noise_tex,
       lights,
+      light_animator: DiscoLightAnimator::new(),
+      last_light_reload: Instant::now(),
       volume_scale,
       yaw: 0.0,
-      spin_speed: 0.45,
-      ball_radius: 1.0,
-      tile_rows: 24,
+      spin_speed: 0.4,
+      ball_radius: 0.6,
+      tile_rows: 18,
       grout: 0.008,
       tile_tilt: 0.03,
       haze_density: 0.09,
@@ -417,12 +467,28 @@ impl DiscoScene {
       beam_gain: 6.0,
       beam_spread: 0.035,
       exposure: 1.0,
-      cam_pos: [0.0, 0.7, 8.0],
-      cam_target: [0.0, 0.0, 0.0],
+      cam_pos: cam_p,
+      cam_target: Self::add([0.0, 0.0, -1.0], cam_p),
       fov: 50.0,
     };
     scene.warm_up();
     scene
+  }
+
+  fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+  }
+
+  fn reload_lights_if_due(&mut self) {
+    if self.last_light_reload.elapsed() < LIGHTS_RELOAD_INTERVAL {
+      return;
+    }
+    self.last_light_reload = Instant::now();
+
+    match load_lights_from_file(LIGHTS_PATH) {
+      Ok(lights) => self.lights = lights,
+      Err(err) => eprintln!("{err}"),
+    }
   }
 
   /// Drivers compile / optimise GLSL lazily on the first draw, which is what caused the
@@ -475,7 +541,8 @@ impl DiscoScene {
       glUniform1f(u.exposure, self.exposure);
 
       glUniform1i(u.num_lights, n as i32);
-      for (i, l) in self.lights.iter().take(n).enumerate() {
+      for (i, base_light) in self.lights.iter().take(n).enumerate() {
+        let l = self.light_animator.animate_light(i, base_light, self.ball_radius);
         let lu = &u.lights[i];
         let d = l.dir();
         let (inc, hits) = l.ball_info(self.ball_radius);
@@ -543,7 +610,10 @@ impl DiscoScene {
 
 impl Updater for DiscoScene {
   fn update(&mut self, ctx: &Context) {
+    self.reload_lights_if_due();
+
     self.yaw = (self.yaw + self.spin_speed * ctx.delta_time) % std::f32::consts::TAU;
+    self.light_animator.update(ctx.delta_time);
 
     // Physical pixel size (correct on high-DPI, and when the CRT FBO is bound).
     let vp = current_viewport();

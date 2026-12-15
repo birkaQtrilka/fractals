@@ -76,6 +76,21 @@ uniform float beam_gain;      // brightness of the rays reflected by the tiles (
 uniform float beam_spread;    // how fast reflected rays widen with distance
 uniform float exposure;
 
+// Radius of the lamp lens in world units. The visible glare disc and the
+// start of the beam both use it, so they match.
+const float LENS_R       = 0.07;
+const float BEAM_START_R = LENS_R * 0.9;   // beam starts almost as wide as the disc
+
+// Spotlight cone with a virtual apex pushed back behind the lamp,
+// so the beam emerges from a disc of radius BEAM_START_R instead of a point.
+float spot_cone(Light L, vec3 p) {
+  if (dot(p - L.pos, L.dir) <= 0.0) return 0.0;          // nothing behind the lens
+  float s    = sqrt(max(1.0 - L.cos_outer * L.cos_outer, 1e-6));
+  vec3  apex = L.pos - L.dir * (BEAM_START_R * L.cos_outer / s);
+  vec3  v    = normalize(p - apex);
+  return smoothstep(L.cos_outer, L.cos_inner, dot(v, L.dir));
+}
+
 // ---------------------------------------------------------------- utils
 float hash13(vec3 p3) {
   p3 = fract(p3 * 0.1031);
@@ -208,13 +223,13 @@ vec3 light_inscatter(Light L, vec3 p, vec3 rd) {
   float d2   = dot(v, v);
   float d    = sqrt(d2);
   vec3  ld   = v / max(d, 1e-4);
-  float cone = smoothstep(L.cos_outer, L.cos_inner, dot(ld, L.dir));
+  float cone = spot_cone(L, p);
   if (cone <= 0.0) return vec3(0.0);
   float sh = ball_shadow(p, L.pos);
   if (sh <= 0.0) return vec3(0.0);
   float atten = L.intensity / (1.0 + L.falloff * d2);
   float ph    = hg(dot(ld, -rd), phase_g);
-  float fade  = smoothstep(0.0, 0.8, d);    // avoid a singularity inside the lamp
+  float fade  = smoothstep(0.0, 0.15, dot(v, L.dir));   // short ramp at the lens
   return L.color * (cone * atten * sh * ph * fade);
 }
 
@@ -417,8 +432,9 @@ vec3 shade_ball(vec3 h, vec3 rd, float pix_world, float jitter) {
   return mix(body, mirror_col, mirror);
 }
 
-// Visible lamp lenses: hot disc + soft halo.
-vec3 lamp_glare(vec3 ro, vec3 rd, float t_block) {
+// Visible lamp lenses: hot disc + soft halo, sized in WORLD units so they
+// shrink and grow with distance from the camera.
+vec3 lamp_glare(vec3 ro, vec3 rd, float t_block, float pix) {
   vec3 g = vec3(0.0);
   int n_lights = min(num_lights, MAX_LIGHTS);
   for (int l = 0; l < n_lights; l++) {
@@ -426,11 +442,31 @@ vec3 lamp_glare(vec3 ro, vec3 rd, float t_block) {
     vec3  tl = L.pos - ro;
     float t  = dot(tl, rd);
     if (t <= 0.0 || t > t_block) continue;
-    float ang    = length(tl - rd * t) / t;
-    float facing = smoothstep(0.0, 0.6, dot(L.dir, normalize(ro - L.pos)));
-    float lens   = 1.0 - smoothstep(0.012, 0.022, ang);
-    float halo   = 0.0016 / (ang * ang + 0.0016);
-    g += L.color * (lens * 10.0 + halo * 1.2) * facing;
+
+    // World-space distance from this camera ray to the lamp centre.
+    float perp = length(tl - rd * t);
+
+    float c_cam   = dot(L.dir, normalize(ro - L.pos));
+    float in_cone = smoothstep(L.cos_outer, L.cos_inner, c_cam);
+    float facing  = mix(0.03, 1.0, in_cone);
+    float power   = L.intensity;
+
+    // Physical size of the lens and halo (world units).
+    const float LENS_R = 0.07;
+    const float HALO_R = 0.12;
+
+    // Keep far-away lamps at least ~1.5 px wide so they don't alias or vanish,
+    // and dim them by the area ratio so they don't get brighter than they should.
+    float min_r = 1.5 * pix * t;
+    float lens_r = max(LENS_R, min_r);
+    float area_k = (LENS_R * LENS_R) / (lens_r * lens_r);
+
+    float lens = 1.0 - smoothstep(0.5 * lens_r, lens_r, perp);
+    float halo_r = max(HALO_R, min_r);
+    float halo = (halo_r * halo_r) / (perp * perp + halo_r * halo_r);
+    float halo_k = (HALO_R * HALO_R) / (halo_r * halo_r);
+
+    g += L.color * power * facing * (lens * 6.0 * area_k + halo * 0.4 * halo_k);
   }
   return g;
 }
@@ -480,8 +516,7 @@ void main() {
   }
 
   vec3 col = base * trans + vol;
-  col += lamp_glare(ro, rd, hit ? bh.x : 1e9) * trans;
-
+  col += lamp_glare(ro, rd, hit ? bh.x : 1e9, pix) * trans;
   col = aces(col * exposure);
   col = pow(col, vec3(1.0 / 2.2));
   col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;   // dither
