@@ -1,7 +1,15 @@
 #version 430 core
 // Volumetric spotlights + faceted mirror disco ball.
 //
-//  * Fullscreen ray-marcher (uses gl_FragCoord, so it works with the shared screen_uv.vs).
+// The same file is compiled twice by the host:
+//
+//  * PASS_VOLUME defined  -> low-resolution pass. Marches the haze along every camera ray
+//                            (ignoring the ball) and writes rgb = in-scattered light,
+//                            a = transmittance. This is the expensive part.
+//  * PASS_VOLUME undefined -> full-resolution composite pass. Pixels that hit the ball are
+//                            marched at full res (they need the exact ray length) and shaded;
+//                            every other pixel just samples the low-res haze.
+//
 //  * Spotlights scatter light in haze (Henyey-Greenstein phase, animated dust noise,
 //    the ball casts a soft shadow into the beams).
 //  * The ball is made of rows of flat square mirror tiles. Each tile reflects the view
@@ -16,7 +24,6 @@ out vec4 FragColor;
 #define MAX_LIGHTS     8
 #define STEPS          64    // volumetric steps along the camera ray
 #define REFLECT_STEPS  12    // volumetric steps along a tile's reflected ray
-// Uncomment if you bind a seamless 3D noise texture on texture unit 0:
 #define USE_NOISE_TEX
 
 const float PI      = 3.14159265359;
@@ -32,6 +39,8 @@ struct Light {
   float cos_inner;    // full-brightness cone edge
   float cos_outer;    // cone fades to zero here
   float falloff;      // 1 / (1 + falloff * d^2)
+  vec3  inc;          // normalized light -> ball centre   (precomputed on the CPU)
+  int   hits_ball;    // 1 if the cone can reach the ball  (precomputed on the CPU)
 };
 uniform Light lights[MAX_LIGHTS];
 uniform int   num_lights;
@@ -40,7 +49,13 @@ uniform int   num_lights;
 uniform sampler3D noise_tex;
 #endif
 
-uniform vec2  resolution;     // physical pixels
+#ifdef PASS_VOLUME
+uniform vec2  target_size;    // size of the low-res target in pixels
+#else
+uniform sampler2D vol_tex;    // low-res haze from the volume pass
+#endif
+
+uniform vec2  resolution;     // full-res physical pixels
 uniform float time;
 
 uniform vec3  cam_pos;
@@ -114,6 +129,17 @@ float hg(float c, float g) {
 
 vec3 aces(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// Camera ray for a full-resolution pixel coordinate.
+vec3 camera_dir(vec2 frag, out float pix) {
+  vec2  uv    = (frag - 0.5 * resolution) / resolution.y;
+  vec3  fwd   = normalize(cam_target - cam_pos);
+  vec3  right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  vec3  up    = cross(right, fwd);
+  float f     = 2.0 * tan(radians(fov) * 0.5);
+  pix = f / resolution.y;                  // ~radians per pixel
+  return normalize(fwd + (uv.x * right + uv.y * up) * f);
 }
 
 // ---------------------------------------------------------------- disco ball tiles
@@ -285,7 +311,8 @@ float haze_modulation(vec3 p) {
   if (haze_noise <= 0.001) return 1.0;
   vec3 q = p * 0.55 + vec3(0.0, -time * 0.04, time * 0.02);
 #ifdef USE_NOISE_TEX
-  float n = texture(noise_tex, q * 0.125).r;
+  // textureLod: no screen-space derivatives needed inside divergent loops.
+  float n = textureLod(noise_tex, q * 0.125, 0.0).r;
 #else
   float n = vnoise(q);
 #endif
@@ -299,29 +326,10 @@ vec3 march(vec3 ro, vec3 rd, float t0, float t1, float jitter, int steps,
   vec3 acc = vec3(0.0);
   if (t1 <= t0) return acc;
 
-  // Using a dynamic loop bound prevents the GLSL compiler from unrolling 8x.
-  int  n_lights = min(num_lights, MAX_LIGHTS);
-  bool do_beams = beams && beam_gain > 0.0;
-  float cy = 1.0, sy = 0.0;
-
-  bool light_hits_ball[MAX_LIGHTS];
-  vec3 inc_dirs[MAX_LIGHTS];
-  if (do_beams) {
-    cy = cos(ball_yaw);
-    sy = sin(ball_yaw);
-    for (int l = 0; l < n_lights; l++) {
-      vec3  to_ball = -lights[l].pos;
-      float d_ball  = length(to_ball);
-      vec3  inc     = to_ball / max(d_ball, 1e-4);
-      inc_dirs[l]   = inc;
-
-      float sin_b = min(ball_radius / max(d_ball, 1e-4), 1.0);
-      float cos_b = sqrt(max(0.0, 1.0 - sin_b * sin_b));
-      float sin_o = sqrt(max(0.0, 1.0 - lights[l].cos_outer * lights[l].cos_outer));
-      float min_c = lights[l].cos_outer * cos_b - sin_o * sin_b;
-      light_hits_ball[l] = (lights[l].cos_outer <= -cos_b) || (dot(lights[l].dir, inc) >= min_c);
-    }
-  }
+  int   n_lights = min(num_lights, MAX_LIGHTS);
+  bool  do_beams = beams && beam_gain > 0.0;
+  float cy = cos(ball_yaw);
+  float sy = sin(ball_yaw);
 
   float dt = (t1 - t0) / float(steps);
   for (int i = 0; i < steps; i++) {
@@ -332,8 +340,8 @@ vec3 march(vec3 ro, vec3 rd, float t0, float t1, float jitter, int steps,
     vec3 s = vec3(0.0);
     for (int l = 0; l < n_lights; l++) {
       s += light_inscatter(lights[l], p, rd);
-      if (do_beams && light_hits_ball[l]) {
-        s += beam_gain * ball_beam(lights[l], p, rd, inc_dirs[l], cy, sy);
+      if (do_beams && lights[l].hits_ball != 0) {
+        s += beam_gain * ball_beam(lights[l], p, rd, lights[l].inc, cy, sy);
       }
     }
     acc   += s * (dens * dt * trans);
@@ -348,6 +356,7 @@ vec3 background(vec3 rd) {
   return mix(vec3(0.010, 0.006, 0.020), vec3(0.030, 0.012, 0.050), k);
 }
 
+#ifndef PASS_VOLUME
 // What a mirror tile "sees" besides the haze: dim room + soft coloured lamp lobes.
 vec3 environment(vec3 h, vec3 r) {
   vec3 c = background(r) * 1.5;
@@ -425,34 +434,52 @@ vec3 lamp_glare(vec3 ro, vec3 rd, float t_block) {
   }
   return g;
 }
+#endif
 
 // ---------------------------------------------------------------- main
 void main() {
+#ifdef PASS_VOLUME
+  // gl_FragCoord is in low-res pixels; map it back to full-res screen coordinates so the
+  // ray matches the one the composite pass would have used at the same screen position.
+  vec2 frag = gl_FragCoord.xy * (resolution / target_size);
+  float jit = ign(gl_FragCoord.xy);
+#else
   vec2 frag = gl_FragCoord.xy;
-  vec2 uv   = (frag - 0.5 * resolution) / resolution.y;
+  float jit = ign(frag);
+#endif
 
-  vec3  fwd   = normalize(cam_target - cam_pos);
-  vec3  right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
-  vec3  up    = cross(right, fwd);
-  float f     = 2.0 * tan(radians(fov) * 0.5);
-  vec3  rd    = normalize(fwd + (uv.x * right + uv.y * up) * f);
-  vec3  ro    = cam_pos;
-  float pix   = f / resolution.y;          // ~radians per pixel
-  float jit   = ign(frag);
+  float pix;
+  vec3  ro = cam_pos;
+  vec3  rd = camera_dir(frag, pix);
 
   vec2  vb  = ray_sphere(ro, rd, volume_radius);
   float vt0 = max(vb.x, 0.0);
   float vt1 = vb.y;
 
-  vec2 bh   = ray_sphere(ro, rd, ball_radius);
-  bool hit  = bh.y > 0.0 && bh.x > 0.0;
-  float t_end = hit ? min(vt1, bh.x) : vt1;
+#ifdef PASS_VOLUME
+  // Marches the whole volume, ignoring the ball. Pixels that hit the ball never read this
+  // (they are marched at full res), and the ball interior is already shadowed / beam-free.
+  float trans;
+  vec3 vol = march(ro, rd, vt0, vt1, jit, STEPS, true, trans);
+  FragColor = vec4(vol, trans);
+#else
+  vec2 bh  = ray_sphere(ro, rd, ball_radius);
+  bool hit = bh.y > 0.0 && bh.x > 0.0;
 
   float trans;
-  vec3 vol = march(ro, rd, vt0, t_end, jit, STEPS, true, trans);
+  vec3  vol;
+  vec3  base;
+  if (hit) {
+    vol  = march(ro, rd, vt0, min(vt1, bh.x), jit, STEPS, true, trans);
+    base = shade_ball(ro + rd * bh.x, rd, pix * bh.x, jit);
+  } else {
+    vec4 v = textureLod(vol_tex, frag / resolution, 0.0);
+    vol    = v.rgb;
+    trans  = v.a;
+    base   = background(rd);
+  }
 
-  vec3 base = hit ? shade_ball(ro + rd * bh.x, rd, pix * bh.x, jit) : background(rd);
-  vec3 col  = base * trans + vol;
+  vec3 col = base * trans + vol;
   col += lamp_glare(ro, rd, hit ? bh.x : 1e9) * trans;
 
   col = aces(col * exposure);
@@ -460,4 +487,5 @@ void main() {
   col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;   // dither
 
   FragColor = vec4(col, 1.0);
+#endif
 }

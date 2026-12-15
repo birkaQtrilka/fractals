@@ -1,65 +1,139 @@
+use std::fs;
+
 use gl33::global_loader::*;
 use gl33::*;
-use noise::{NoiseFn, Perlin};
 
-use crate::learn_opengl::{create_texture_3d_r8, GlProgram, ShaderProgram};
+use crate::learn_opengl::{
+  create_texture_2d, create_texture_3d_r8, GlProgram, ShaderProgram, SCREEN_VS,
+};
 use crate::program::Updater;
 use crate::Context;
 
 /// Must match MAX_LIGHTS in disco.fs.
 const MAX_LIGHTS: usize = 8;
 const NOISE_TEX_SIZE: usize = 32;
+/// Lattice cells across the noise texture; matches `q * 0.125` in disco.fs.
+const NOISE_PERIOD: i32 = 8;
+const FRAG_PATH: &str = "assets/shaders/disco/disco.fs";
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
   let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
   [v[0] / l, v[1] / l, v[2] / l]
 }
 
-/// Generates a seamlessly tileable 32x32x32 3D Perlin noise buffer (`u8`)
-/// using a variance-normalized smoothstep cross-fade across periodic boundaries.
-fn generate_tileable_perlin_3d(size: usize, period: f64, seed: u32) -> Vec<u8> {
-  let perlin = Perlin::new(seed);
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+  a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn xorshift32(s: &mut u32) -> u32 {
+  let mut x = *s;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  *s = x;
+  x
+}
+
+/// Uniform float in [0, 1).
+fn rnd(s: &mut u32) -> f32 {
+  (xorshift32(s) >> 8) as f32 / 16_777_216.0
+}
+
+/// Seamlessly tileable 3D gradient (Perlin) noise as a `size^3` byte buffer.
+///
+/// The gradient lattice itself is periodic (`period` cells per edge), so the result tiles
+/// perfectly with ONE sample per texel (the old version blended 8 samples per texel, which
+/// was ~8x slower and noticeably slow in debug builds). Samples are taken at texel centres,
+/// which is exactly what the GPU's `GL_LINEAR` + `GL_REPEAT` lookup assumes.
+fn generate_tileable_perlin_3d(size: usize, period: i32, seed: u32) -> Vec<u8> {
+  let cells = (period * period * period) as usize;
+  let mut rng = seed.wrapping_mul(2_654_435_761).wrapping_add(0x6D2B_79F5) | 1;
+
+  let mut grads: Vec<[f32; 3]> = Vec::with_capacity(cells);
+  for _ in 0..cells {
+    let g = loop {
+      let v = [
+        rnd(&mut rng) * 2.0 - 1.0,
+        rnd(&mut rng) * 2.0 - 1.0,
+        rnd(&mut rng) * 2.0 - 1.0,
+      ];
+      let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+      if l2 > 1e-3 && l2 <= 1.0 {
+        let inv = 1.0 / l2.sqrt();
+        break [v[0] * inv, v[1] * inv, v[2] * inv];
+      }
+    };
+    grads.push(g);
+  }
+
+  let grad = |ix: i32, iy: i32, iz: i32| -> [f32; 3] {
+    let x = ix.rem_euclid(period);
+    let y = iy.rem_euclid(period);
+    let z = iz.rem_euclid(period);
+    grads[((z * period + y) * period + x) as usize]
+  };
+  let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+  let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+
+  let scale = period as f32 / size as f32;
   let mut data = Vec::with_capacity(size * size * size);
 
-  let weights = |t: f64| -> [f64; 2] {
-    let s = t * t * (3.0 - 2.0 * t);
-    let a = 1.0 - s;
-    let b = s;
-    let inv_norm = 1.0 / (a * a + b * b).sqrt();
-    [a * inv_norm, b * inv_norm]
-  };
-
   for z in 0..size {
-    let wz = z as f64 / size as f64;
-    let zw = weights(wz);
+    let pz = (z as f32 + 0.5) * scale;
+    let fz0 = pz.floor();
+    let fz = pz - fz0;
+    let iz = fz0 as i32;
+    let wz = fade(fz);
     for y in 0..size {
-      let wy = y as f64 / size as f64;
-      let yw = weights(wy);
+      let py = (y as f32 + 0.5) * scale;
+      let fy0 = py.floor();
+      let fy = py - fy0;
+      let iy = fy0 as i32;
+      let wy = fade(fy);
       for x in 0..size {
-        let wx = x as f64 / size as f64;
-        let xw = weights(wx);
+        let px = (x as f32 + 0.5) * scale;
+        let fx0 = px.floor();
+        let fx = px - fx0;
+        let ix = fx0 as i32;
+        let wx = fade(fx);
 
-        let mut val = 0.0;
-        for iz in 0..2 {
-          for iy in 0..2 {
-            for ix in 0..2 {
-              let w = xw[ix] * yw[iy] * zw[iz];
-              let sample = perlin.get([
-                (wx - ix as f64) * period,
-                (wy - iy as f64) * period,
-                (wz - iz as f64) * period,
-              ]);
-              val += w * sample;
-            }
-          }
-        }
+        let corner = |dx: i32, dy: i32, dz: i32| -> f32 {
+          let g = grad(ix + dx, iy + dy, iz + dz);
+          g[0] * (fx - dx as f32) + g[1] * (fy - dy as f32) + g[2] * (fz - dz as f32)
+        };
+        let x00 = lerp(corner(0, 0, 0), corner(1, 0, 0), wx);
+        let x10 = lerp(corner(0, 1, 0), corner(1, 1, 0), wx);
+        let x01 = lerp(corner(0, 0, 1), corner(1, 0, 1), wx);
+        let x11 = lerp(corner(0, 1, 1), corner(1, 1, 1), wx);
+        let val = lerp(lerp(x00, x10, wy), lerp(x01, x11, wy), wz) * 1.15;
 
-        let byte = ((val * 0.75 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        data.push(byte);
+        data.push(((val * 0.75 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
       }
     }
   }
   data
+}
+
+/// Builds one variant of the disco fragment shader. `defines` is injected right after
+/// `#version`, so the same file produces both the volumetric pass and the composite pass.
+fn build_pass(defines: &str, tag: &str) -> ShaderProgram {
+  let read = |p: &str| {
+    fs::read_to_string(p).unwrap_or_else(|e| panic!("Failed to read {p}: {e}"))
+  };
+  let vs = read(SCREEN_VS);
+  let frag = read(FRAG_PATH).replacen(
+    "#version 430 core",
+    &format!("#version 430 core\n{defines}"),
+    1,
+  );
+  ShaderProgram::from_vert_frag_cached(&vs, &frag, Some(tag))
+    .unwrap_or_else(|e| panic!("{FRAG_PATH} [{tag}]: {e}"))
+}
+
+fn current_viewport() -> [i32; 4] {
+  let mut vp = [0i32; 4];
+  unsafe { glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr()); }
+  vp
 }
 
 struct LightUniforms {
@@ -70,6 +144,8 @@ struct LightUniforms {
   cos_inner: i32,
   cos_outer: i32,
   falloff: i32,
+  inc: i32,
+  hits_ball: i32,
 }
 
 impl LightUniforms {
@@ -82,12 +158,15 @@ impl LightUniforms {
       cos_inner: p.loc(&format!("lights[{i}].cos_inner")),
       cos_outer: p.loc(&format!("lights[{i}].cos_outer")),
       falloff: p.loc(&format!("lights[{i}].falloff")),
+      inc: p.loc(&format!("lights[{i}].inc")),
+      hits_ball: p.loc(&format!("lights[{i}].hits_ball")),
     }
   }
 }
 
 struct Uniforms {
   resolution: i32,
+  target_size: i32,
   time: i32,
   cam_pos: i32,
   cam_target: i32,
@@ -104,15 +183,17 @@ struct Uniforms {
   beam_gain: i32,
   beam_spread: i32,
   exposure: i32,
-  noise_tex: i32,
   num_lights: i32,
   lights: [LightUniforms; MAX_LIGHTS],
 }
 
 impl Uniforms {
+  // Locations that a given pass doesn't use (or the compiler optimised out) are -1,
+  // and glUniform* silently ignores -1, so both passes can share this struct.
   fn new(p: &ShaderProgram) -> Self {
     Self {
       resolution: p.loc("resolution"),
+      target_size: p.loc("target_size"),
       time: p.loc("time"),
       cam_pos: p.loc("cam_pos"),
       cam_target: p.loc("cam_target"),
@@ -129,7 +210,6 @@ impl Uniforms {
       beam_gain: p.loc("beam_gain"),
       beam_spread: p.loc("beam_spread"),
       exposure: p.loc("exposure"),
-      noise_tex: p.loc("noise_tex"),
       num_lights: p.loc("num_lights"),
       lights: std::array::from_fn(|i| LightUniforms::new(p, i)),
     }
@@ -165,6 +245,12 @@ impl SpotLight {
     }
   }
 
+  pub fn new_with_target(pos: [f32; 3], color: [f32; 3], intensity: f32, target: [f32; 3], ) -> Self {
+    let mut s = Self::new(pos, color, intensity);
+    s.target = target;
+    s
+  }
+
   fn dir(&self) -> [f32; 3] {
     normalize([
       self.target[0] - self.pos[0],
@@ -172,13 +258,84 @@ impl SpotLight {
       self.target[2] - self.pos[2],
     ])
   }
+
+  /// (direction light -> ball centre, whether the cone can reach the ball).
+  /// This used to be recomputed for every pixel in the shader.
+  fn ball_info(&self, ball_radius: f32) -> ([f32; 3], bool) {
+    let to_ball = [-self.pos[0], -self.pos[1], -self.pos[2]];
+    let d = dot(to_ball, to_ball).sqrt().max(1e-4);
+    let inc = [to_ball[0] / d, to_ball[1] / d, to_ball[2] / d];
+
+    let cos_outer = self.cone_angle.cos();
+    let sin_b = (ball_radius / d).min(1.0);
+    let cos_b = (1.0 - sin_b * sin_b).max(0.0).sqrt();
+    let sin_o = (1.0 - cos_outer * cos_outer).max(0.0).sqrt();
+    let min_c = cos_outer * cos_b - sin_o * sin_b;
+
+    let hits = cos_outer <= -cos_b || dot(self.dir(), inc) >= min_c;
+    (inc, hits)
+  }
+}
+
+/// Low-resolution RGBA16F target holding the haze (rgb = in-scattered light, a = transmittance).
+struct VolumeTarget {
+  fbo: u32,
+  tex: u32,
+  w: i32,
+  h: i32,
+}
+
+impl VolumeTarget {
+  fn size_for(vp: &[i32; 4], scale: f32) -> (i32, i32) {
+    (
+      ((vp[2] as f32 * scale).ceil() as i32).max(1),
+      ((vp[3] as f32 * scale).ceil() as i32).max(1),
+    )
+  }
+
+  fn new(w: i32, h: i32) -> Self {
+    let mut prev_tex = 0;
+    unsafe { glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut prev_tex); }
+
+    let tex = create_texture_2d(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_LINEAR, GL_CLAMP_TO_EDGE);
+
+    let mut fbo = 0;
+    unsafe {
+      glBindTexture(GL_TEXTURE_2D, prev_tex as u32);
+      glGenFramebuffers(1, &mut fbo);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+      assert_eq!(
+        glCheckFramebufferStatus(GL_FRAMEBUFFER).0,
+        GL_FRAMEBUFFER_COMPLETE.0,
+        "disco volume framebuffer incomplete"
+      );
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    Self { fbo, tex, w, h }
+  }
+
+  fn destroy(&self) {
+    unsafe {
+      glDeleteFramebuffers(1, &self.fbo);
+      glDeleteTextures(1, &self.tex);
+    }
+  }
 }
 
 pub struct DiscoScene {
+  /// Full-resolution composite pass (ball, background, upsampled haze).
   pub program: ShaderProgram,
+  /// Low-resolution haze / beam pass (the expensive one).
+  volume_program: ShaderProgram,
   uniforms: Uniforms,
+  vol_uniforms: Uniforms,
+  target: VolumeTarget,
   pub noise_tex: u32,
   pub lights: Vec<SpotLight>,
+
+  /// Resolution of the haze pass relative to the window (0.5 = a quarter of the pixels).
+  pub volume_scale: f32,
 
   // ball
   pub yaw: f32,
@@ -205,34 +362,48 @@ pub struct DiscoScene {
 
 impl DiscoScene {
   pub fn new() -> Self {
-    let program = ShaderProgram::fullscreen("assets/shaders/disco/disco.fs");
+    let program = build_pass("", "disco");
+    let volume_program = build_pass("#define PASS_VOLUME", "disco_volume");
     let uniforms = Uniforms::new(&program);
+    let vol_uniforms = Uniforms::new(&volume_program);
 
-    // 8.0 Perlin periods across the 32^3 texture matches `q * 0.125` in disco.fs
-    let noise_bytes = generate_tileable_perlin_3d(NOISE_TEX_SIZE, 8.0, 1);
+    let noise_bytes = generate_tileable_perlin_3d(NOISE_TEX_SIZE, NOISE_PERIOD, 1);
     let noise_tex = create_texture_3d_r8(NOISE_TEX_SIZE as i32, GL_LINEAR, GL_REPEAT, &noise_bytes);
-    program.set_i32("noise_tex", 0);
 
-    let mut sweep_left = SpotLight::new([-4.2, 0.5, -1.5], [1.00, 0.50, 0.08], 7.0);
-    sweep_left.target = [4.0, 2.5, 1.0]; // aims across the frame instead of at the ball
+    // Sampler bindings are program state: set them once instead of every frame.
+    program.set_i32("noise_tex", 0);
+    program.set_i32("vol_tex", 1);
+    volume_program.set_i32("noise_tex", 0);
+
+    let volume_scale = 0.5;
+    let (tw, th) = VolumeTarget::size_for(&current_viewport(), volume_scale);
+    let target = VolumeTarget::new(tw, th);
+
+    let mut sweep_left = SpotLight::new([-4.2, 0.5, -1.5], [1.00, 0.50, 0.08], 4.0);
+    sweep_left.target = [4.0, -1.5, 1.0]; // aims across the frame instead of at the ball
     sweep_left.cone_angle = 0.12;
     sweep_left.softness = 0.25;
 
     let lights = vec![
       // warm orange from the left
-      SpotLight::new([-3.8, 0.4, -2.0], [1.00, 0.52, 0.10], 6.0),
+      SpotLight {target: [-4.0, 2.5, 1.0], cone_angle: 0.12 ,..SpotLight::new([4.8, 0.4, -2.0], [1.00, 0.52, 0.10], 4.0)},
       // amber / gold from the right
       // SpotLight::new([3.6, 1.6, -3.0], [1.00, 0.68, 0.15], 6.0),
       // violet from above, in front (off-screen)
       // SpotLight::new([0.6, 4.6, 2.0], [0.55, 0.25, 1.00], 5.0),
-      // sweep_left, // disabled for testing
+      sweep_left, // disabled for testing
     ];
+    let _ = sweep_left;
 
-    Self {
+    let mut scene = Self {
       program,
+      volume_program,
       uniforms,
+      vol_uniforms,
+      target,
       noise_tex,
       lights,
+      volume_scale,
       yaw: 0.0,
       spin_speed: 0.45,
       ball_radius: 1.0,
@@ -249,29 +420,41 @@ impl DiscoScene {
       cam_pos: [0.0, 0.7, 8.0],
       cam_target: [0.0, 0.0, 0.0],
       fov: 50.0,
+    };
+    scene.warm_up();
+    scene
+  }
+
+  /// Drivers compile / optimise GLSL lazily on the first draw, which is what caused the
+  /// stall right after boot. Do that draw here (1-pixel viewport, then glFinish) so it
+  /// happens during loading instead of in the first presented frames.
+  fn warm_up(&mut self) {
+    let vp = current_viewport();
+    self.render_volume(vp, 0.0, true);
+    self.bind_composite(vp, 0.0);
+    unsafe {
+      glViewport(0, 0, 1, 1);
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+      glViewport(vp[0], vp[1], vp[2], vp[3]);
+      glFinish();
     }
   }
-}
 
-impl Updater for DiscoScene {
-  fn update(&mut self, ctx: &Context) {
-    self.yaw = (self.yaw + self.spin_speed * ctx.delta_time) % std::f32::consts::TAU;
+  fn ensure_target(&mut self, vp: &[i32; 4]) {
+    let (w, h) = VolumeTarget::size_for(vp, self.volume_scale);
+    if w != self.target.w || h != self.target.h {
+      self.target.destroy();
+      self.target = VolumeTarget::new(w, h);
+    }
+  }
 
-    // Physical pixel size (correct on high-DPI, and when the CRT FBO is bound).
-    let mut vp = [0i32; 4];
-    unsafe { glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr()); }
-
-    let u = &self.uniforms;
+  /// Uploads every uniform for the currently bound program.
+  fn upload_uniforms(&self, u: &Uniforms, res: [f32; 2], target: [f32; 2], time: f32) {
     let n = self.lights.len().min(MAX_LIGHTS);
-
-    self.program.use_program();
     unsafe {
-      glActiveTexture(GL_TEXTURE0);
-      glBindTexture(GL_TEXTURE_3D, self.noise_tex);
-      glUniform1i(u.noise_tex, 0);
-
-      glUniform2f(u.resolution, vp[2] as f32, vp[3] as f32);
-      glUniform1f(u.time, ctx.time);
+      glUniform2f(u.resolution, res[0], res[1]);
+      glUniform2f(u.target_size, target[0], target[1]);
+      glUniform1f(u.time, time);
 
       glUniform3f(u.cam_pos, self.cam_pos[0], self.cam_pos[1], self.cam_pos[2]);
       glUniform3f(u.cam_target, self.cam_target[0], self.cam_target[1], self.cam_target[2]);
@@ -295,6 +478,7 @@ impl Updater for DiscoScene {
       for (i, l) in self.lights.iter().take(n).enumerate() {
         let lu = &u.lights[i];
         let d = l.dir();
+        let (inc, hits) = l.ball_info(self.ball_radius);
         glUniform3f(lu.pos, l.pos[0], l.pos[1], l.pos[2]);
         glUniform3f(lu.dir, d[0], d[1], d[2]);
         glUniform3f(lu.color, l.color[0], l.color[1], l.color[2]);
@@ -302,7 +486,69 @@ impl Updater for DiscoScene {
         glUniform1f(lu.cos_inner, (l.cone_angle * (1.0 - l.softness)).cos());
         glUniform1f(lu.cos_outer, l.cone_angle.cos());
         glUniform1f(lu.falloff, l.falloff);
+        glUniform3f(lu.inc, inc[0], inc[1], inc[2]);
+        glUniform1i(lu.hits_ball, hits as i32);
       }
     }
+  }
+
+  /// Pass 1: haze + reflected beams into the low-res target.
+  /// Restores the framebuffer, viewport and blend state afterwards.
+  fn render_volume(&mut self, vp: [i32; 4], time: f32, tiny: bool) {
+    self.ensure_target(&vp);
+    let (tw, th) = (self.target.w, self.target.h);
+
+    let mut prev_fbo = 0;
+    let mut blend = 0;
+    unsafe {
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut prev_fbo);
+      glGetIntegerv(GL_BLEND, &mut blend);
+      glDisable(GL_BLEND); // alpha holds transmittance here, it must not be blended
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_3D, self.noise_tex);
+    }
+
+    self.volume_program.use_program();
+    self.upload_uniforms(
+      &self.vol_uniforms,
+      [vp[2] as f32, vp[3] as f32],
+      [tw as f32, th as f32],
+      time,
+    );
+
+    unsafe {
+      glBindFramebuffer(GL_FRAMEBUFFER, self.target.fbo);
+      if tiny { glViewport(0, 0, 1, 1); } else { glViewport(0, 0, tw, th); }
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+
+      glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo as u32);
+      glViewport(vp[0], vp[1], vp[2], vp[3]);
+      if blend != 0 { glEnable(GL_BLEND); }
+    }
+  }
+
+  /// Pass 2 setup: leaves the composite program bound; main's fullscreen draw runs it.
+  fn bind_composite(&self, vp: [i32; 4], time: f32) {
+    unsafe {
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D, self.target.tex);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_3D, self.noise_tex);
+    }
+    self.program.use_program();
+    let res = [vp[2] as f32, vp[3] as f32];
+    self.upload_uniforms(&self.uniforms, res, res, time);
+  }
+}
+
+impl Updater for DiscoScene {
+  fn update(&mut self, ctx: &Context) {
+    self.yaw = (self.yaw + self.spin_speed * ctx.delta_time) % std::f32::consts::TAU;
+
+    // Physical pixel size (correct on high-DPI, and when the CRT FBO is bound).
+    let vp = current_viewport();
+
+    self.render_volume(vp, ctx.time, false);
+    self.bind_composite(vp, ctx.time);
   }
 }

@@ -239,7 +239,7 @@ fn main() {
         crt.trigger_flicker_with(0.5,1.0);
         crt.trigger_glitch_with(
           random_in_range(0.2, 0.8),
-          random_in_range(1.0, 10.0),
+          random_in_range(0.4, 1.2),
           random_in_range(0.35, 0.85),
         );
       }
