@@ -202,6 +202,8 @@ struct Uniforms {
   beam_gain: i32,
   beam_spread: i32,
   exposure: i32,
+  room_min: i32,
+  room_max: i32,
   num_lights: i32,
   lights: [LightUniforms; MAX_LIGHTS],
 }
@@ -229,6 +231,8 @@ impl Uniforms {
       beam_gain: p.loc("beam_gain"),
       beam_spread: p.loc("beam_spread"),
       exposure: p.loc("exposure"),
+      room_min: p.loc("room_min"),
+      room_max: p.loc("room_max"),
       num_lights: p.loc("num_lights"),
       lights: std::array::from_fn(|i| LightUniforms::new(p, i)),
     }
@@ -355,7 +359,7 @@ impl VolumeTarget {
 }
 
 pub struct DiscoScene {
-  /// Full-resolution composite pass (ball, background, upsampled haze).
+  /// Full-resolution composite pass (ball, room, upsampled haze).
   pub program: ShaderProgram,
   /// Low-resolution haze / beam pass (the expensive one).
   volume_program: ShaderProgram,
@@ -382,10 +386,15 @@ pub struct DiscoScene {
   pub haze_density: f32,
   pub haze_noise: f32,
   pub phase_g: f32,
+  /// Haze sphere radius around the origin. Must reach the farthest room corner.
   pub volume_radius: f32,
   pub beam_gain: f32,   // reflected rays from the tiles, 0 disables
   pub beam_spread: f32,
   pub exposure: f32,
+
+  // room (axis-aligned box in world units; keep the camera and lamps inside it)
+  pub room_min: [f32; 3],
+  pub room_max: [f32; 3],
 
   // camera
   pub cam_pos: [f32; 3],
@@ -463,10 +472,12 @@ impl DiscoScene {
       haze_density: 0.09,
       haze_noise: 0.6,
       phase_g: 0.4,
-      volume_radius: 10.0,
+      volume_radius: 16.0, // was 10.0; must reach the farthest room corner
       beam_gain: 6.0,
       beam_spread: 0.035,
       exposure: 1.0,
+      room_min: [-8.0, -3.0, -9.0],
+      room_max: [8.0, 5.0, 12.0],
       cam_pos: cam_p,
       cam_target: Self::add([0.0, 0.0, -1.0], cam_p),
       fov: 50.0,
@@ -539,6 +550,9 @@ impl DiscoScene {
       glUniform1f(u.beam_gain, self.beam_gain);
       glUniform1f(u.beam_spread, self.beam_spread);
       glUniform1f(u.exposure, self.exposure);
+
+      glUniform3f(u.room_min, self.room_min[0], self.room_min[1], self.room_min[2]);
+      glUniform3f(u.room_max, self.room_max[0], self.room_max[1], self.room_max[2]);
 
       glUniform1i(u.num_lights, n as i32);
       for (i, base_light) in self.lights.iter().take(n).enumerate() {

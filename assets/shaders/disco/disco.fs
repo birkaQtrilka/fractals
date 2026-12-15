@@ -1,20 +1,25 @@
 #version 430 core
-// Volumetric spotlights + faceted mirror disco ball.
+// Volumetric spotlights + faceted mirror disco ball inside a rectangular room.
 //
 // The same file is compiled twice by the host:
 //
 //  * PASS_VOLUME defined  -> low-resolution pass. Marches the haze along every camera ray
-//                            (ignoring the ball) and writes rgb = in-scattered light,
-//                            a = transmittance. This is the expensive part.
+//                            (ignoring the ball, stopping at the room walls) and writes
+//                            rgb = in-scattered light, a = transmittance. This is the
+//                            expensive part.
 //  * PASS_VOLUME undefined -> full-resolution composite pass. Pixels that hit the ball are
 //                            marched at full res (they need the exact ray length) and shaded;
-//                            every other pixel just samples the low-res haze.
+//                            every other pixel shades the room surface it sees and samples
+//                            the low-res haze.
 //
 //  * Spotlights scatter light in haze (Henyey-Greenstein phase, animated dust noise,
 //    the ball casts a soft shadow into the beams).
 //  * The ball is made of rows of flat square mirror tiles. Each tile reflects the view
 //    ray, the reflection is marched through the haze too, and lamps glint in the tiles.
-//  * Every lit tile also throws a thin reflected beam into the haze (the "sparkle rays").
+//  * Every lit tile also throws a thin reflected beam into the haze (the "sparkle rays"),
+//    which now also lands on the floor / walls as sparkle dots.
+//  * The room is an axis-aligned box (room_min .. room_max): checkered floor, panelled
+//    walls, dark ceiling. Camera and lamps should be inside it.
 //
 // The ball sits at the world origin and spins around the Y (yaw) axis.
 
@@ -71,10 +76,13 @@ uniform float tile_tilt;      // random per-tile misalignment
 uniform float haze_density;
 uniform float haze_noise;     // 0 = uniform haze, 1 = strongly clumped dust
 uniform float phase_g;        // -1..1, forward scattering
-uniform float volume_radius;  // haze is simulated inside this sphere
+uniform float volume_radius;  // haze is simulated inside this sphere (must cover the room)
 uniform float beam_gain;      // brightness of the rays reflected by the tiles (0 = off)
 uniform float beam_spread;    // how fast reflected rays widen with distance
 uniform float exposure;
+
+uniform vec3  room_min;       // room box, world units (camera + lamps should be inside)
+uniform vec3  room_max;
 
 // Radius of the lamp lens in world units. The visible glare disc and the
 // start of the beam both use it, so they match.
@@ -133,6 +141,20 @@ vec2 ray_sphere(vec3 ro, vec3 rd, float r) {
   if (h < 0.0) return vec2(-1.0);
   h = sqrt(h);
   return vec2(-b - h, -b + h);
+}
+
+// Distance along rd to where a ray leaves the room box, plus the inward-facing wall normal.
+float room_exit(vec3 ro, vec3 rd, out vec3 n) {
+  vec3 d = vec3(abs(rd.x) < 1e-6 ? 1e-6 : rd.x,
+                abs(rd.y) < 1e-6 ? 1e-6 : rd.y,
+                abs(rd.z) < 1e-6 ? 1e-6 : rd.z);
+  vec3  tf = max((room_min - ro) / d, (room_max - ro) / d);
+  float t  = min(tf.x, min(tf.y, tf.z));
+  n = vec3(0.0);
+  if      (t == tf.x) n.x = -sign(d.x);
+  else if (t == tf.y) n.y = -sign(d.y);
+  else                n.z = -sign(d.z);
+  return max(t, 0.0);
 }
 
 // Henyey-Greenstein (without the 1/4pi). Avoids expensive pow(..., 1.5).
@@ -372,9 +394,60 @@ vec3 background(vec3 rd) {
 }
 
 #ifndef PASS_VOLUME
-// What a mirror tile "sees" besides the haze: dim room + soft coloured lamp lobes.
+// Floor / walls / ceiling at point p with inward-facing normal n.
+// `beams` adds the sparkle dots thrown by the ball's tiles (skipped in tile reflections
+// to keep them cheap).
+vec3 shade_room(vec3 p, vec3 n, bool beams) {
+  vec3 alb;
+  if (n.y > 0.5) {                                   // floor: checker
+    vec2  g  = floor(p.xz * 0.5);
+    float ch = mod(g.x + g.y, 2.0);
+    alb = mix(vec3(0.05, 0.045, 0.06), vec3(0.14, 0.12, 0.15), ch);
+  } else if (n.y < -0.5) {                           // ceiling
+    alb = vec3(0.04, 0.035, 0.05);
+  } else {                                           // walls: panels
+    vec2  uv   = abs(n.x) > 0.5 ? p.zy : p.xy;
+    vec2  f    = abs(fract(uv * 0.5) - 0.5);
+    float line = smoothstep(0.47, 0.5, max(f.x, f.y));
+    alb = vec3(0.10, 0.07, 0.14) * (1.0 - 0.6 * line);
+  }
+
+  vec3 col = alb * vec3(0.10, 0.07, 0.16);           // ambient
+
+  int  n_lights = min(num_lights, MAX_LIGHTS);
+  vec3 lit = vec3(0.0);
+  for (int l = 0; l < n_lights; l++) {
+    Light L = lights[l];
+    vec3  v  = p - L.pos;
+    float d2 = dot(v, v);
+    vec3  ld = v * inversesqrt(max(d2, 1e-8));
+    float cone = smoothstep(L.cos_outer, L.cos_inner, dot(ld, L.dir));
+    if (cone <= 0.0) continue;
+    float ndl = max(dot(n, -ld), 0.0);
+    lit += L.color * (cone * L.intensity / (1.0 + L.falloff * d2) * ndl
+                      * ball_shadow(p, L.pos));
+  }
+  col += alb * lit * 1.5;
+
+  if (beams && beam_gain > 0.0) {
+    float cy = cos(ball_yaw), sy = sin(ball_yaw);
+    vec3 spots = vec3(0.0);
+    for (int l = 0; l < n_lights; l++) {
+      if (lights[l].hits_ball != 0) {
+        // Passing n as "rd" makes the phase term forward-scattering, so dots look uniform.
+        spots += ball_beam(lights[l], p, n, lights[l].inc, cy, sy);
+      }
+    }
+    col += 0.8 * beam_gain * spots;
+  }
+  return col;
+}
+
+// What a mirror tile "sees" besides the haze: the lit room + soft coloured lamp lobes.
 vec3 environment(vec3 h, vec3 r) {
-  vec3 c = background(r) * 1.5;
+  vec3  wn;
+  float tw = room_exit(h, r, wn);
+  vec3  c  = shade_room(h + r * tw, wn, false);
   int n_lights = min(num_lights, MAX_LIGHTS);
   for (int l = 0; l < n_lights; l++) {
     Light L = lights[l];
@@ -413,8 +486,9 @@ vec3 shade_ball(vec3 h, vec3 rd, float pix_world, float jitter) {
   vec3 r    = reflect(rd, tile.normal);
   vec3 refl = environment(h, r);
 
-  // The tile reflects the hazy beams too.
-  float rt1 = ray_sphere(h, r, volume_radius).y;
+  // The tile reflects the hazy beams too (up to the wall the reflected ray hits).
+  vec3  rwn;
+  float rt1 = min(ray_sphere(h, r, volume_radius).y, room_exit(h, r, rwn));
   float tr;
   vec3 vol = march(h, r, 0.03, rt1, jitter, REFLECT_STEPS, false, tr);
   refl = refl * tr + vol;
@@ -488,13 +562,16 @@ void main() {
   vec3  ro = cam_pos;
   vec3  rd = camera_dir(frag, pix);
 
+  vec3  wn;
+  float tw  = room_exit(ro, rd, wn);          // distance to the wall this ray ends on
   vec2  vb  = ray_sphere(ro, rd, volume_radius);
   float vt0 = max(vb.x, 0.0);
-  float vt1 = vb.y;
+  float vt1 = min(vb.y, tw);                  // haze stops at the wall
 
 #ifdef PASS_VOLUME
-  // Marches the whole volume, ignoring the ball. Pixels that hit the ball never read this
-  // (they are marched at full res), and the ball interior is already shadowed / beam-free.
+  // Marches the whole volume up to the wall, ignoring the ball. Pixels that hit the ball
+  // never read this (they are marched at full res), and the ball interior is already
+  // shadowed / beam-free.
   float trans;
   vec3 vol = march(ro, rd, vt0, vt1, jit, STEPS, true, trans);
   FragColor = vec4(vol, trans);
@@ -512,11 +589,11 @@ void main() {
     vec4 v = textureLod(vol_tex, frag / resolution, 0.0);
     vol    = v.rgb;
     trans  = v.a;
-    base   = background(rd);
+    base   = shade_room(ro + rd * tw, wn, true);
   }
 
   vec3 col = base * trans + vol;
-  col += lamp_glare(ro, rd, hit ? bh.x : 1e9, pix) * trans;
+  col += lamp_glare(ro, rd, hit ? bh.x : tw, pix) * trans;
   col = aces(col * exposure);
   col = pow(col, vec3(1.0 / 2.2));
   col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;   // dither
