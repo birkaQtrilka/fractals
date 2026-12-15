@@ -1,0 +1,463 @@
+#version 430 core
+// Volumetric spotlights + faceted mirror disco ball.
+//
+//  * Fullscreen ray-marcher (uses gl_FragCoord, so it works with the shared screen_uv.vs).
+//  * Spotlights scatter light in haze (Henyey-Greenstein phase, animated dust noise,
+//    the ball casts a soft shadow into the beams).
+//  * The ball is made of rows of flat square mirror tiles. Each tile reflects the view
+//    ray, the reflection is marched through the haze too, and lamps glint in the tiles.
+//  * Every lit tile also throws a thin reflected beam into the haze (the "sparkle rays").
+//
+// The ball sits at the world origin and spins around the Y (yaw) axis.
+
+out vec4 FragColor;
+
+// ---------------------------------------------------------------- tuning
+#define MAX_LIGHTS     8
+#define STEPS          64    // volumetric steps along the camera ray
+#define REFLECT_STEPS  12    // volumetric steps along a tile's reflected ray
+// Uncomment if you bind a seamless 3D noise texture on texture unit 0:
+#define USE_NOISE_TEX
+
+const float PI      = 3.14159265359;
+const float TAU     = 6.28318530718;
+const float HALF_PI = 1.57079632679;
+
+// ---------------------------------------------------------------- uniforms
+struct Light {
+  vec3  pos;
+  vec3  dir;          // normalized, light -> target
+  vec3  color;
+  float intensity;
+  float cos_inner;    // full-brightness cone edge
+  float cos_outer;    // cone fades to zero here
+  float falloff;      // 1 / (1 + falloff * d^2)
+};
+uniform Light lights[MAX_LIGHTS];
+uniform int   num_lights;
+
+#ifdef USE_NOISE_TEX
+uniform sampler3D noise_tex;
+#endif
+
+uniform vec2  resolution;     // physical pixels
+uniform float time;
+
+uniform vec3  cam_pos;
+uniform vec3  cam_target;
+uniform float fov;            // vertical, degrees
+
+uniform float ball_radius;
+uniform float ball_yaw;       // radians
+uniform int   tile_rows;      // rows of tiles from pole to pole
+uniform float grout;          // gap between tiles (radians of arc)
+uniform float tile_tilt;      // random per-tile misalignment
+
+uniform float haze_density;
+uniform float haze_noise;     // 0 = uniform haze, 1 = strongly clumped dust
+uniform float phase_g;        // -1..1, forward scattering
+uniform float volume_radius;  // haze is simulated inside this sphere
+uniform float beam_gain;      // brightness of the rays reflected by the tiles (0 = off)
+uniform float beam_spread;    // how fast reflected rays widen with distance
+uniform float exposure;
+
+// ---------------------------------------------------------------- utils
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 hash32(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+// Interleaved gradient noise: cheap per-pixel jitter to hide step banding.
+float ign(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float vnoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash13(i),                  hash13(i + vec3(1, 0, 0)), f.x),
+        mix(hash13(i + vec3(0, 1, 0)),  hash13(i + vec3(1, 1, 0)), f.x), f.y),
+    mix(mix(hash13(i + vec3(0, 0, 1)),  hash13(i + vec3(1, 0, 1)), f.x),
+        mix(hash13(i + vec3(0, 1, 1)),  hash13(i + vec3(1, 1, 1)), f.x), f.y),
+    f.z);
+}
+
+vec3 rot_y_cs(vec3 v, float c, float s) {
+  return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+// Sphere centred on the origin. rd must be normalized. Returns (t_near, t_far) or (-1,-1).
+vec2 ray_sphere(vec3 ro, vec3 rd, float r) {
+  float b = dot(ro, rd);
+  float c = dot(ro, ro) - r * r;
+  float h = b * b - c;
+  if (h < 0.0) return vec2(-1.0);
+  h = sqrt(h);
+  return vec2(-b - h, -b + h);
+}
+
+// Henyey-Greenstein (without the 1/4pi). Avoids expensive pow(..., 1.5).
+float hg(float c, float g) {
+  float g2 = g * g;
+  float d  = max(1.0 + g2 - 2.0 * g * c, 1e-4);
+  return (1.0 - g2) / (d * sqrt(d));
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------- disco ball tiles
+struct Tile {
+  vec3 center;   // world-space direction of the tile centre (untilted)
+  vec3 normal;   // world-space mirror normal (with random tilt)
+  vec2 arc;      // offset of the lookup point from the tile centre, radians of arc (u, v)
+  vec2 size;     // tile extent in radians of arc (u, v)
+};
+
+Tile make_tile_cs(float row, float col, float lat_c, float cl, float dlat,
+                  float lon_cell, float cy, float sy) {
+  float lon_c = (col + 0.5) * lon_cell - PI;
+  vec3  nc    = vec3(cl * cos(lon_c), sin(lat_c), cl * sin(lon_c));
+  vec3  rnd   = hash32(vec2(row, col)) - 0.5;
+  vec3  nt    = normalize(nc + rnd * tile_tilt);
+
+  Tile t;
+  t.center = rot_y_cs(nc, cy, sy);
+  t.normal = rot_y_cs(nt, cy, sy);
+  t.size   = vec2(lon_cell * cl, dlat);
+  t.arc    = vec2(0.0);
+  return t;
+}
+
+// n_world: unit direction from the ball centre.
+Tile get_tile(vec3 n_world) {
+  float cy   = cos(ball_yaw), sy = sin(ball_yaw);
+  vec3  nl   = rot_y_cs(n_world, cy, -sy);
+  float rows = float(tile_rows);
+  float dlat = PI / rows;
+
+  float lat   = asin(clamp(nl.y, -1.0, 1.0));
+  float lon   = atan(nl.z, nl.x);
+  float lat_f = (lat + HALF_PI) / dlat;
+  float row   = min(floor(lat_f), rows - 1.0);
+  float lat_c = (row + 0.5) * dlat - HALF_PI;
+  float cl    = cos(lat_c);
+
+  float cols     = max(3.0, floor(TAU * cl / dlat));
+  float lon_cell = TAU / cols;
+  float lon_f    = (lon + PI) / lon_cell;
+  float col      = min(floor(lon_f), cols - 1.0);
+
+  Tile t = make_tile_cs(row, col, lat_c, cl, dlat, lon_cell, cy, sy);
+  t.arc  = vec2((lon_f - col - 0.5) * t.size.x, (lat_f - row - 0.5) * dlat);
+  return t;
+}
+
+// ---------------------------------------------------------------- light helpers
+// Soft shadow of the ball on the segment p -> light position.
+float ball_shadow(vec3 p, vec3 lpos) {
+  vec3  seg = lpos - p;
+  float len = length(seg);
+  vec3  dir = seg / len;
+  float b   = dot(-p, dir);                 // distance along the segment to closest approach
+  if (b <= 0.0 || b >= len) return 1.0;
+  float d   = length(p + dir * b);
+  float pen = 0.04 + 0.05 * b;              // penumbra widens with distance from the ball
+  return smoothstep(ball_radius - pen, ball_radius + pen, d);
+}
+
+// Light scattered towards the camera at point p, from one spotlight.
+vec3 light_inscatter(Light L, vec3 p, vec3 rd) {
+  vec3  v    = p - L.pos;
+  float d2   = dot(v, v);
+  float d    = sqrt(d2);
+  vec3  ld   = v / max(d, 1e-4);
+  float cone = smoothstep(L.cos_outer, L.cos_inner, dot(ld, L.dir));
+  if (cone <= 0.0) return vec3(0.0);
+  float sh = ball_shadow(p, L.pos);
+  if (sh <= 0.0) return vec3(0.0);
+  float atten = L.intensity / (1.0 + L.falloff * d2);
+  float ph    = hg(dot(ld, -rd), phase_g);
+  float fade  = smoothstep(0.0, 0.8, d);    // avoid a singularity inside the lamp
+  return L.color * (cone * atten * sh * ph * fade);
+}
+
+vec3 eval_tile_beam(Light L, vec3 p, vec3 rd, Tile t, float w0) {
+  vec3  tpos = t.center * ball_radius;
+  vec3  dl   = tpos - L.pos;
+  float d2   = dot(dl, dl);
+  vec3  it   = dl * inversesqrt(max(d2, 1e-8));
+
+  float facing = dot(t.normal, -it);
+  if (facing <= 0.0) return vec3(0.0);
+
+  float lc = smoothstep(L.cos_outer, L.cos_inner, dot(it, L.dir));
+  if (lc <= 0.0) return vec3(0.0);
+
+  vec3  rt = reflect(it, t.normal);
+  vec3  v  = p - tpos;
+  float tt = dot(v, rt);
+  if (tt <= 0.0) return vec3(0.0);
+
+  float w     = w0 + tt * beam_spread;
+  float perp2 = dot(v, v) - tt * tt;
+  if (perp2 >= w * w) return vec3(0.0);
+
+  float perp  = sqrt(max(perp2, 0.0));
+  float prof  = 1.0 - smoothstep(0.3 * w, w, perp);
+  float k     = w0 / w;
+  float atten = L.intensity / (1.0 + L.falloff * d2);
+  float ph    = hg(dot(rt, -rd), phase_g);
+  return L.color * (lc * atten * prof * k * k * ph * facing);
+}
+
+// Reflected sparkle beams passing through p:
+// 1. Solves the continuous sphere reflection point with damped iterations (fixes near-ball shadow gap).
+// 2. Sums the 2x2 nearest tile neighborhood (fixes shadow cutouts where tilted beams intersect).
+vec3 ball_beam(Light L, vec3 p, vec3 rd, vec3 inc, float cy, float sy) {
+  float dist = length(p);
+  if (dist < ball_radius * 1.005 || dist > volume_radius) return vec3(0.0);
+  vec3 dir = p / dist;
+
+  vec3  hv = dir - inc;
+  float hl = length(hv);
+  if (hl < 1e-3) return vec3(0.0);
+  vec3 n = hv / hl;
+
+  // Continuous damped iteration (no tile snapping during root-finding).
+  for (int k = 0; k < 3; k++) {
+    vec3  q    = n * ball_radius;
+    vec3  pq   = p - q;
+    float d_pq = length(pq);
+    if (d_pq < 1e-4) break;
+    vec3  hv2  = (pq / d_pq) - normalize(q - L.pos);
+    float hl2  = length(hv2);
+    if (hl2 < 1e-3) break;
+    float alpha = clamp(d_pq / (0.15 * ball_radius + d_pq), 0.12, 1.0);
+    n = normalize(mix(n, hv2 / hl2, alpha));
+  }
+
+  // Single trig conversion to ball-local (lat, lon), then test 2x2 nearest tiles.
+  vec3  nl    = rot_y_cs(n, cy, -sy);
+  float rows  = float(tile_rows);
+  float dlat  = PI / rows;
+  float lat   = asin(clamp(nl.y, -1.0, 1.0));
+  float lon   = atan(nl.z, nl.x);
+  float lat_f = (lat + HALF_PI) / dlat;
+  float r0    = min(floor(lat_f), rows - 1.0);
+  float dr    = (lat_f - r0 >= 0.5) ? 1.0 : -1.0;
+  float w0    = ball_radius * dlat * 0.6;
+
+  vec3 sum = vec3(0.0);
+  for (int ir = 0; ir < 2; ir++) {
+    float row = r0 + float(ir) * dr;
+    if (row < 0.0 || row >= rows) continue;
+
+    float lat_c    = (row + 0.5) * dlat - HALF_PI;
+    float cl       = cos(lat_c);
+    float cols     = max(3.0, floor(TAU * cl / dlat));
+    float lon_cell = TAU / cols;
+    float lon_f    = (lon + PI) / lon_cell;
+    float c0       = min(floor(lon_f), cols - 1.0);
+    float dc       = (lon_f - c0 >= 0.5) ? 1.0 : -1.0;
+
+    for (int ic = 0; ic < 2; ic++) {
+      float col = mod(c0 + float(ic) * dc, cols);
+      Tile t = make_tile_cs(row, col, lat_c, cl, dlat, lon_cell, cy, sy);
+      sum += eval_tile_beam(L, p, rd, t, w0);
+    }
+  }
+  return sum;
+}
+
+// ---------------------------------------------------------------- volumetrics
+float haze_modulation(vec3 p) {
+  if (haze_noise <= 0.001) return 1.0;
+  vec3 q = p * 0.55 + vec3(0.0, -time * 0.04, time * 0.02);
+#ifdef USE_NOISE_TEX
+  float n = texture(noise_tex, q * 0.125).r;
+#else
+  float n = vnoise(q);
+#endif
+  return max(1.0 + haze_noise * (n - 0.5) * 2.0, 0.0);
+}
+
+// Ray-marches the haze between t0 and t1 and returns the accumulated in-scattered light.
+vec3 march(vec3 ro, vec3 rd, float t0, float t1, float jitter, int steps,
+           bool beams, out float trans) {
+  trans = 1.0;
+  vec3 acc = vec3(0.0);
+  if (t1 <= t0) return acc;
+
+  // Using a dynamic loop bound prevents the GLSL compiler from unrolling 8x.
+  int  n_lights = min(num_lights, MAX_LIGHTS);
+  bool do_beams = beams && beam_gain > 0.0;
+  float cy = 1.0, sy = 0.0;
+
+  bool light_hits_ball[MAX_LIGHTS];
+  vec3 inc_dirs[MAX_LIGHTS];
+  if (do_beams) {
+    cy = cos(ball_yaw);
+    sy = sin(ball_yaw);
+    for (int l = 0; l < n_lights; l++) {
+      vec3  to_ball = -lights[l].pos;
+      float d_ball  = length(to_ball);
+      vec3  inc     = to_ball / max(d_ball, 1e-4);
+      inc_dirs[l]   = inc;
+
+      float sin_b = min(ball_radius / max(d_ball, 1e-4), 1.0);
+      float cos_b = sqrt(max(0.0, 1.0 - sin_b * sin_b));
+      float sin_o = sqrt(max(0.0, 1.0 - lights[l].cos_outer * lights[l].cos_outer));
+      float min_c = lights[l].cos_outer * cos_b - sin_o * sin_b;
+      light_hits_ball[l] = (lights[l].cos_outer <= -cos_b) || (dot(lights[l].dir, inc) >= min_c);
+    }
+  }
+
+  float dt = (t1 - t0) / float(steps);
+  for (int i = 0; i < steps; i++) {
+    float t    = t0 + (float(i) + jitter) * dt;
+    vec3  p    = ro + rd * t;
+    float dens = haze_density * haze_modulation(p);
+
+    vec3 s = vec3(0.0);
+    for (int l = 0; l < n_lights; l++) {
+      s += light_inscatter(lights[l], p, rd);
+      if (do_beams && light_hits_ball[l]) {
+        s += beam_gain * ball_beam(lights[l], p, rd, inc_dirs[l], cy, sy);
+      }
+    }
+    acc   += s * (dens * dt * trans);
+    trans *= exp(-dens * dt * 0.35);
+  }
+  return acc;
+}
+
+// ---------------------------------------------------------------- shading
+vec3 background(vec3 rd) {
+  float k = rd.y * 0.5 + 0.5;
+  return mix(vec3(0.010, 0.006, 0.020), vec3(0.030, 0.012, 0.050), k);
+}
+
+// What a mirror tile "sees" besides the haze: dim room + soft coloured lamp lobes.
+vec3 environment(vec3 h, vec3 r) {
+  vec3 c = background(r) * 1.5;
+  int n_lights = min(num_lights, MAX_LIGHTS);
+  for (int l = 0; l < n_lights; l++) {
+    Light L = lights[l];
+    c += L.color * L.intensity * 0.012 * pow(max(dot(r, normalize(L.pos - h)), 0.0), 6.0);
+  }
+  return c;
+}
+
+vec3 shade_ball(vec3 h, vec3 rd, float pix_world, float jitter) {
+  vec3 ng   = h / ball_radius;
+  Tile tile = get_tile(ng);
+
+  // Anti-aliased tile edge: signed distance (radians of arc) to the mirror border.
+  float cosv   = max(dot(ng, -rd), 0.15);
+  float foot   = pix_world / (ball_radius * cosv);
+  float edge   = min(0.5 * tile.size.x - grout - abs(tile.arc.x),
+                     0.5 * tile.size.y - grout - abs(tile.arc.y));
+  float mirror = smoothstep(-0.75 * foot, 0.75 * foot, edge);
+
+  int n_lights = min(num_lights, MAX_LIGHTS);
+
+  // Direct light on the ball body (grout and a faint sheen on the tiles).
+  vec3 lit = vec3(0.0);
+  for (int l = 0; l < n_lights; l++) {
+    Light L = lights[l];
+    vec3  v  = h - L.pos;
+    float d2 = dot(v, v);
+    vec3  ld = v * inversesqrt(max(d2, 1e-8));
+    float cone = smoothstep(L.cos_outer, L.cos_inner, dot(ld, L.dir));
+    lit += L.color * (cone * L.intensity / (1.0 + L.falloff * d2) * max(dot(ng, -ld), 0.0));
+  }
+  vec3 body = vec3(0.015, 0.016, 0.022) + lit * 0.03;
+
+  if (mirror <= 0.001) return body;
+
+  vec3 r    = reflect(rd, tile.normal);
+  vec3 refl = environment(h, r);
+
+  // The tile reflects the hazy beams too.
+  float rt1 = ray_sphere(h, r, volume_radius).y;
+  float tr;
+  vec3 vol = march(h, r, 0.03, rt1, jitter, REFLECT_STEPS, false, tr);
+  refl = refl * tr + vol;
+
+  // Lamps glinting in the tiles.
+  for (int l = 0; l < n_lights; l++) {
+    Light L = lights[l];
+    float c     = dot(r, normalize(L.pos - h));
+    float glint = smoothstep(0.9982, 0.99995, c);
+    float cone  = smoothstep(L.cos_outer, L.cos_inner, dot(normalize(h - L.pos), L.dir));
+    refl += L.color * (glint * cone * L.intensity * 2.0);
+  }
+
+  vec3 mirror_col = refl * vec3(0.92, 0.95, 1.00) + lit * 0.04;
+  return mix(body, mirror_col, mirror);
+}
+
+// Visible lamp lenses: hot disc + soft halo.
+vec3 lamp_glare(vec3 ro, vec3 rd, float t_block) {
+  vec3 g = vec3(0.0);
+  int n_lights = min(num_lights, MAX_LIGHTS);
+  for (int l = 0; l < n_lights; l++) {
+    Light L = lights[l];
+    vec3  tl = L.pos - ro;
+    float t  = dot(tl, rd);
+    if (t <= 0.0 || t > t_block) continue;
+    float ang    = length(tl - rd * t) / t;
+    float facing = smoothstep(0.0, 0.6, dot(L.dir, normalize(ro - L.pos)));
+    float lens   = 1.0 - smoothstep(0.012, 0.022, ang);
+    float halo   = 0.0016 / (ang * ang + 0.0016);
+    g += L.color * (lens * 10.0 + halo * 1.2) * facing;
+  }
+  return g;
+}
+
+// ---------------------------------------------------------------- main
+void main() {
+  vec2 frag = gl_FragCoord.xy;
+  vec2 uv   = (frag - 0.5 * resolution) / resolution.y;
+
+  vec3  fwd   = normalize(cam_target - cam_pos);
+  vec3  right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  vec3  up    = cross(right, fwd);
+  float f     = 2.0 * tan(radians(fov) * 0.5);
+  vec3  rd    = normalize(fwd + (uv.x * right + uv.y * up) * f);
+  vec3  ro    = cam_pos;
+  float pix   = f / resolution.y;          // ~radians per pixel
+  float jit   = ign(frag);
+
+  vec2  vb  = ray_sphere(ro, rd, volume_radius);
+  float vt0 = max(vb.x, 0.0);
+  float vt1 = vb.y;
+
+  vec2 bh   = ray_sphere(ro, rd, ball_radius);
+  bool hit  = bh.y > 0.0 && bh.x > 0.0;
+  float t_end = hit ? min(vt1, bh.x) : vt1;
+
+  float trans;
+  vec3 vol = march(ro, rd, vt0, t_end, jit, STEPS, true, trans);
+
+  vec3 base = hit ? shade_ball(ro + rd * bh.x, rd, pix * bh.x, jit) : background(rd);
+  vec3 col  = base * trans + vol;
+  col += lamp_glare(ro, rd, hit ? bh.x : 1e9) * trans;
+
+  col = aces(col * exposure);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;   // dither
+
+  FragColor = vec4(col, 1.0);
+}

@@ -1,6 +1,3 @@
-use std::{fs};
-
-use gl33::global_loader::*;
 use crate::{Context, learn_opengl::{GlProgram, ShaderProgram}, mover::MoveData};
 use crate::util::log_map_range;
 

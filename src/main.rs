@@ -10,9 +10,12 @@ mod gradient;
 mod compute_ext;
 mod util;
 mod crt;
+mod disco;
 
 use crate::crt::{CrtEffect, CrtParams};
 use crate::compute_ext::ComputeExt;
+use crate::disco::disco::DiscoScene;
+use crate::flow_field::Field;
 use crate::gradient::gradient_runner::Gradient;
 use crate::input_handling::*;
 use crate::julia_set::JuliaSet;
@@ -133,7 +136,7 @@ fn main() {
   );
 
   let mut crt = CrtEffect::new(vp[2], vp[3]);
-  let mut crt_worlds = vec![false, true, true, true];
+  let mut crt_worlds = vec![false, true, true, true, false];
   let crt_params = vec![
     CrtParams::my_experiment(),
     CrtParams::amber_terminal(),
@@ -180,8 +183,9 @@ fn main() {
       Rc::clone(&ctx.input_handler),
       Rc::clone(&compute_extern),
     )),
+    Box::new(DiscoScene::new()),
   ];
-  let mut world_index = 0;
+  let mut world_index = 4;
 
   let start_time = Instant::now();
   let mut last_frame_time = start_time;

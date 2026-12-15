@@ -4,18 +4,11 @@ use crate::mover::MoveData;
 use crate::{learn_opengl::ShaderProgram, program::Updater};
 
 use std::cell::RefCell;
-use std::ffi::c_void;
-use std::fs;
 use std::rc::Rc;
 use gl33::{GL_CLAMP_TO_EDGE, GL_R8UI, GL_RED_INTEGER};
 use gl33::GL_NEAREST;
 use gl33::GL_TEXTURE_2D;
-use gl33::GL_TEXTURE_MAG_FILTER;
-use gl33::GL_TEXTURE_MIN_FILTER;
-use gl33::GL_TEXTURE_WRAP_S;
-use gl33::GL_TEXTURE_WRAP_T;
 use gl33::GL_TEXTURE0;
-use gl33::GL_UNPACK_ALIGNMENT;
 use gl33::GL_UNSIGNED_BYTE;
 use gl33::global_loader::*;
 
