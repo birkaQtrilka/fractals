@@ -163,6 +163,7 @@ struct LightUniforms {
   cos_inner: i32,
   cos_outer: i32,
   falloff: i32,
+  beam_start_radius: i32,
   inc: i32,
   hits_ball: i32,
 }
@@ -177,6 +178,7 @@ impl LightUniforms {
       cos_inner: p.loc(&format!("lights[{i}].cos_inner")),
       cos_outer: p.loc(&format!("lights[{i}].cos_outer")),
       falloff: p.loc(&format!("lights[{i}].falloff")),
+      beam_start_radius: p.loc(&format!("lights[{i}].beam_start_radius")),
       inc: p.loc(&format!("lights[{i}].inc")),
       hits_ball: p.loc(&format!("lights[{i}].hits_ball")),
     }
@@ -197,6 +199,8 @@ struct Uniforms {
   tile_tilt: i32,
   haze_density: i32,
   haze_noise: i32,
+  haze_extinction: i32,
+  haze_ambient: i32,
   phase_g: i32,
   volume_radius: i32,
   beam_gain: i32,
@@ -226,6 +230,8 @@ impl Uniforms {
       tile_tilt: p.loc("tile_tilt"),
       haze_density: p.loc("haze_density"),
       haze_noise: p.loc("haze_noise"),
+      haze_extinction: p.loc("haze_extinction"),
+      haze_ambient: p.loc("haze_ambient"),
       phase_g: p.loc("phase_g"),
       volume_radius: p.loc("volume_radius"),
       beam_gain: p.loc("beam_gain"),
@@ -253,6 +259,8 @@ pub struct SpotLight {
   pub softness: f32,
   /// Distance attenuation: 1 / (1 + falloff * d^2).
   pub falloff: f32,
+  /// Beam radius at the lamp plane, in world units. Larger values push the virtual apex farther back.
+  pub beam_start_radius: f32,
 }
 
 impl Default for SpotLight {
@@ -265,6 +273,8 @@ impl Default for SpotLight {
       cone_angle: 0.28,
       softness: 0.35,
       falloff: 0.02,
+      // Matches the previous shader constant: 0.07 * 0.9.
+      beam_start_radius: 0.063,
     }
   }
 }
@@ -385,6 +395,10 @@ pub struct DiscoScene {
   // haze / volumetrics
   pub haze_density: f32,
   pub haze_noise: f32,
+  /// How strongly the mist hides what is behind it (higher = walls fade out sooner).
+  pub haze_extinction: f32,
+  /// Faint glow of the mist itself so it is visible outside the beams.
+  pub haze_ambient: f32,
   pub phase_g: f32,
   /// Haze sphere radius around the origin. Must reach the farthest room corner.
   pub volume_radius: f32,
@@ -470,7 +484,9 @@ impl DiscoScene {
       grout: 0.008,
       tile_tilt: 0.03,
       haze_density: 0.09,
-      haze_noise: 0.6,
+      haze_noise: 0.9,
+      haze_extinction: 1.0,
+      haze_ambient: 0.03,
       phase_g: 0.4,
       volume_radius: 16.0, // was 10.0; must reach the farthest room corner
       beam_gain: 6.0,
@@ -545,6 +561,8 @@ impl DiscoScene {
 
       glUniform1f(u.haze_density, self.haze_density);
       glUniform1f(u.haze_noise, self.haze_noise);
+      glUniform1f(u.haze_extinction, self.haze_extinction);
+      glUniform1f(u.haze_ambient, self.haze_ambient);
       glUniform1f(u.phase_g, self.phase_g);
       glUniform1f(u.volume_radius, self.volume_radius);
       glUniform1f(u.beam_gain, self.beam_gain);
@@ -567,6 +585,7 @@ impl DiscoScene {
         glUniform1f(lu.cos_inner, (l.cone_angle * (1.0 - l.softness)).cos());
         glUniform1f(lu.cos_outer, l.cone_angle.cos());
         glUniform1f(lu.falloff, l.falloff);
+        glUniform1f(lu.beam_start_radius, l.beam_start_radius);
         glUniform3f(lu.inc, inc[0], inc[1], inc[2]);
         glUniform1i(lu.hits_ball, hits as i32);
       }

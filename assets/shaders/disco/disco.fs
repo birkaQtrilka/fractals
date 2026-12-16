@@ -44,6 +44,7 @@ struct Light {
   float cos_inner;    // full-brightness cone edge
   float cos_outer;    // cone fades to zero here
   float falloff;      // 1 / (1 + falloff * d^2)
+  float beam_start_radius; // radius of the beam where it leaves the lamp, in world units
   vec3  inc;          // normalized light -> ball centre   (precomputed on the CPU)
   int   hits_ball;    // 1 if the cone can reach the ball  (precomputed on the CPU)
 };
@@ -75,6 +76,8 @@ uniform float tile_tilt;      // random per-tile misalignment
 
 uniform float haze_density;
 uniform float haze_noise;     // 0 = uniform haze, 1 = strongly clumped dust
+uniform float haze_extinction;// how strongly haze hides what is behind it (1 = physical-ish)
+uniform float haze_ambient;   // faint glow of the mist itself, so it shows outside the beams
 uniform float phase_g;        // -1..1, forward scattering
 uniform float volume_radius;  // haze is simulated inside this sphere (must cover the room)
 uniform float beam_gain;      // brightness of the rays reflected by the tiles (0 = off)
@@ -84,17 +87,14 @@ uniform float exposure;
 uniform vec3  room_min;       // room box, world units (camera + lamps should be inside)
 uniform vec3  room_max;
 
-// Radius of the lamp lens in world units. The visible glare disc and the
-// start of the beam both use it, so they match.
-const float LENS_R       = 0.07;
-const float BEAM_START_R = LENS_R * 0.9;   // beam starts almost as wide as the disc
-
-// Spotlight cone with a virtual apex pushed back behind the lamp,
-// so the beam emerges from a disc of radius BEAM_START_R instead of a point.
+// Spotlight cone with a virtual apex pushed back behind the lamp.
+// Each light's beam_start_radius sets the beam radius at the lamp plane,
+// so increasing it moves the virtual apex farther behind the lamp.
 float spot_cone(Light L, vec3 p) {
   if (dot(p - L.pos, L.dir) <= 0.0) return 0.0;          // nothing behind the lens
-  float s    = sqrt(max(1.0 - L.cos_outer * L.cos_outer, 1e-6));
-  vec3  apex = L.pos - L.dir * (BEAM_START_R * L.cos_outer / s);
+  float s = sqrt(max(1.0 - L.cos_outer * L.cos_outer, 1e-6));
+  float start_radius = max(L.beam_start_radius, 0.0);
+  vec3  apex = L.pos - L.dir * (start_radius * L.cos_outer / s);
   vec3  v    = normalize(p - apex);
   return smoothstep(L.cos_outer, L.cos_inner, dot(v, L.dir));
 }
@@ -345,15 +345,21 @@ vec3 ball_beam(Light L, vec3 p, vec3 rd, vec3 inc, float cy, float sy) {
 
 // ---------------------------------------------------------------- volumetrics
 float haze_modulation(vec3 p) {
-  if (haze_noise <= 0.001) return 1.0;
+  // Mist pools near the floor and thins out towards the ceiling.
+  float hgt   = clamp((p.y - room_min.y) / max(room_max.y - room_min.y, 1e-3), 0.0, 1.0);
+  float layer = mix(1.8, 0.55, hgt);
+
+  if (haze_noise <= 0.001) return layer;
   vec3 q = p * 0.55 + vec3(0.0, -time * 0.04, time * 0.02);
 #ifdef USE_NOISE_TEX
   // textureLod: no screen-space derivatives needed inside divergent loops.
-  float n = textureLod(noise_tex, q * 0.125, 0.0).r;
+  // Two octaves: big drifting banks plus finer wisps.
+  float n = 0.65 * textureLod(noise_tex, q * 0.125, 0.0).r
+          + 0.35 * textureLod(noise_tex, q * 0.31 + 0.37, 0.0).r;
 #else
-  float n = vnoise(q);
+  float n = 0.65 * vnoise(q) + 0.35 * vnoise(q * 2.5 + 3.7);
 #endif
-  return max(1.0 + haze_noise * (n - 0.5) * 2.0, 0.0);
+  return layer * max(1.0 + haze_noise * (n - 0.5) * 2.0, 0.0);
 }
 
 // Ray-marches the haze between t0 and t1 and returns the accumulated in-scattered light.
@@ -381,8 +387,9 @@ vec3 march(vec3 ro, vec3 rd, float t0, float t1, float jitter, int steps,
         s += beam_gain * ball_beam(lights[l], p, rd, lights[l].inc, cy, sy);
       }
     }
+    s += haze_ambient * vec3(0.50, 0.38, 0.90);          // the mist itself catches stray light
     acc   += s * (dens * dt * trans);
-    trans *= exp(-dens * dt * 0.35);
+    trans *= exp(-dens * dt * haze_extinction);
   }
   return acc;
 }
@@ -523,22 +530,23 @@ vec3 lamp_glare(vec3 ro, vec3 rd, float t_block, float pix) {
     float c_cam   = dot(L.dir, normalize(ro - L.pos));
     float in_cone = smoothstep(L.cos_outer, L.cos_inner, c_cam);
     float facing  = mix(0.03, 1.0, in_cone);
-    float power   = L.intensity;
+    float power   = L.intensity * 4;
 
-    // Physical size of the lens and halo (world units).
-    const float LENS_R = 0.07;
-    const float HALO_R = 0.12;
+    // Match the visible hot disc to this light's beam start radius.
+    // Keep the soft halo proportionally larger than the disc.
+    float lens_base_r = max(L.beam_start_radius, 0.0);
+    float halo_base_r = lens_base_r * (0.12 / 0.07);
 
     // Keep far-away lamps at least ~1.5 px wide so they don't alias or vanish,
     // and dim them by the area ratio so they don't get brighter than they should.
     float min_r = 1.5 * pix * t;
-    float lens_r = max(LENS_R, min_r);
-    float area_k = (LENS_R * LENS_R) / (lens_r * lens_r);
+    float lens_r = max(lens_base_r, min_r);
+    float area_k = (lens_base_r * lens_base_r) / (lens_r * lens_r);
 
     float lens = 1.0 - smoothstep(0.5 * lens_r, lens_r, perp);
-    float halo_r = max(HALO_R, min_r);
+    float halo_r = max(halo_base_r, min_r);
     float halo = (halo_r * halo_r) / (perp * perp + halo_r * halo_r);
-    float halo_k = (HALO_R * HALO_R) / (halo_r * halo_r);
+    float halo_k = (halo_base_r * halo_base_r) / (halo_r * halo_r);
 
     g += L.color * power * facing * (lens * 6.0 * area_k + halo * 0.4 * halo_k);
   }
