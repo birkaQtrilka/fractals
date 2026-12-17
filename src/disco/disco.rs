@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gl33::global_loader::*;
 use gl33::*;
@@ -11,6 +11,9 @@ use crate::learn_opengl::{
   create_texture_2d, create_texture_3d_r8, GlProgram, ShaderProgram, SCREEN_VS,
 };
 use crate::program::Updater;
+use crate::scene3d::assets::AssetManager;
+use crate::scene3d::geometry_pass::GeometryPass;
+use crate::scene3d::object::{SceneDesc, SceneObject};
 use crate::Context;
 
 /// Must match MAX_LIGHTS in disco.fs.
@@ -21,6 +24,7 @@ const NOISE_PERIOD: i32 = 8;
 const FRAG_PATH: &str = "assets/shaders/disco/disco.fs";
 const LIGHTS_PATH: &str = "assets/disco_lights.json";
 const LIGHTS_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+const SCENE_PATH: &str = "assets/disco_scene.json";
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
   let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
@@ -208,6 +212,9 @@ struct Uniforms {
   exposure: i32,
   room_min: i32,
   room_max: i32,
+  cam_near: i32,
+  cam_far: i32,
+  procedural_room: i32,
   num_lights: i32,
   lights: [LightUniforms; MAX_LIGHTS],
 }
@@ -239,8 +246,35 @@ impl Uniforms {
       exposure: p.loc("exposure"),
       room_min: p.loc("room_min"),
       room_max: p.loc("room_max"),
+      cam_near: p.loc("cam_near"),
+      cam_far: p.loc("cam_far"),
+      procedural_room: p.loc("procedural_room"),
       num_lights: p.loc("num_lights"),
       lights: std::array::from_fn(|i| LightUniforms::new(p, i)),
+    }
+  }
+
+}
+
+fn scene_mtime() -> Option<SystemTime> {
+  fs::metadata(SCENE_PATH).and_then(|m| m.modified()).ok()
+}
+
+fn load_scene(assets: &mut AssetManager) -> Vec<SceneObject> {
+  if !Path::new(SCENE_PATH).exists() {
+    if let Ok(json) = serde_json::to_string_pretty(&SceneDesc::default()) {
+      let _ = fs::write(SCENE_PATH, json);
+    }
+    return Vec::new();
+  }
+  let parsed = fs::read_to_string(SCENE_PATH)
+    .map_err(|e| e.to_string())
+    .and_then(|s| serde_json::from_str::<SceneDesc>(&s).map_err(|e| e.to_string()));
+  match parsed {
+    Ok(desc) => assets.build_scene(&desc),
+    Err(e) => {
+      eprintln!("Failed to load {SCENE_PATH}: {e}");
+      Vec::new()
     }
   }
 }
@@ -380,6 +414,13 @@ pub struct DiscoScene {
   pub lights: Vec<SpotLight>,
   pub light_animator: DiscoLightAnimator,
   last_light_reload: Instant,
+  pub assets: AssetManager,
+  pub objects: Vec<SceneObject>,
+  geometry: GeometryPass,
+  scene_modified: Option<SystemTime>,
+  last_scene_check: Instant,
+  /// Draw the analytic box room where no geometry covers the pixel.
+  pub procedural_room: bool,
 
   /// Resolution of the haze pass relative to the window (0.5 = a quarter of the pixels).
   pub volume_scale: f32,
@@ -422,6 +463,10 @@ impl DiscoScene {
     let volume_program = build_pass("#define PASS_VOLUME", "disco_volume");
     let uniforms = Uniforms::new(&program);
     let vol_uniforms = Uniforms::new(&volume_program);
+    let mut assets = AssetManager::new();
+    let objects = load_scene(&mut assets);
+    let scene_modified = scene_mtime();
+    let geometry = GeometryPass::new(&current_viewport());
 
     let noise_bytes = generate_tileable_perlin_3d(NOISE_TEX_SIZE, NOISE_PERIOD, 1);
     let noise_tex = create_texture_3d_r8(NOISE_TEX_SIZE as i32, GL_LINEAR, GL_REPEAT, &noise_bytes);
@@ -429,7 +474,12 @@ impl DiscoScene {
     // Sampler bindings are program state: set them once instead of every frame.
     program.set_i32("noise_tex", 0);
     program.set_i32("vol_tex", 1);
+    program.set_i32("g_depth", 2);
+    program.set_i32("g_albedo", 3);
+    program.set_i32("g_normal", 4);
+    program.set_i32("g_emissive", 5);
     volume_program.set_i32("noise_tex", 0);
+    volume_program.set_i32("g_depth", 2);
 
     let volume_scale = 0.5;
     let (tw, th) = VolumeTarget::size_for(&current_viewport(), volume_scale);
@@ -476,6 +526,12 @@ impl DiscoScene {
       lights,
       light_animator: DiscoLightAnimator::new(),
       last_light_reload: Instant::now(),
+      assets,
+      objects,
+      geometry,
+      scene_modified,
+      last_scene_check: Instant::now(),
+      procedural_room: false,
       volume_scale,
       yaw: 0.0,
       spin_speed: 0.4,
@@ -510,11 +566,25 @@ impl DiscoScene {
     if self.last_light_reload.elapsed() < LIGHTS_RELOAD_INTERVAL {
       return;
     }
+
     self.last_light_reload = Instant::now();
 
     match load_lights_from_file(LIGHTS_PATH) {
       Ok(lights) => self.lights = lights,
       Err(err) => eprintln!("{err}"),
+    }
+  }
+
+  fn reload_scene_if_due(&mut self) {
+    if self.last_scene_check.elapsed() < LIGHTS_RELOAD_INTERVAL {
+      return;
+    }
+    self.last_scene_check = Instant::now();
+    let m = scene_mtime();
+    if m != self.scene_modified {
+      self.assets.clear_cache();
+      self.objects = load_scene(&mut self.assets);
+      self.scene_modified = m;
     }
   }
 
@@ -571,6 +641,9 @@ impl DiscoScene {
 
       glUniform3f(u.room_min, self.room_min[0], self.room_min[1], self.room_min[2]);
       glUniform3f(u.room_max, self.room_max[0], self.room_max[1], self.room_max[2]);
+      glUniform1f(u.cam_near, self.geometry.near);
+      glUniform1f(u.cam_far, self.geometry.far);
+      glUniform1i(u.procedural_room, self.procedural_room as i32);
 
       glUniform1i(u.num_lights, n as i32);
       for (i, base_light) in self.lights.iter().take(n).enumerate() {
@@ -608,6 +681,8 @@ impl DiscoScene {
       glBindTexture(GL_TEXTURE_3D, self.noise_tex);
     }
 
+    self.geometry.gbuffer.bind_depth();
+    unsafe { glActiveTexture(GL_TEXTURE0); }
     self.volume_program.use_program();
     self.upload_uniforms(
       &self.vol_uniforms,
@@ -635,6 +710,8 @@ impl DiscoScene {
       glActiveTexture(GL_TEXTURE0);
       glBindTexture(GL_TEXTURE_3D, self.noise_tex);
     }
+    self.geometry.gbuffer.bind_all();
+    unsafe { glActiveTexture(GL_TEXTURE0); }
     self.program.use_program();
     let res = [vp[2] as f32, vp[3] as f32];
     self.upload_uniforms(&self.uniforms, res, res, time);
@@ -644,6 +721,7 @@ impl DiscoScene {
 impl Updater for DiscoScene {
   fn update(&mut self, ctx: &Context) {
     self.reload_lights_if_due();
+    self.reload_scene_if_due();
 
     self.yaw = (self.yaw + self.spin_speed * ctx.delta_time) % std::f32::consts::TAU;
     self.light_animator.update(ctx.delta_time);
@@ -651,6 +729,7 @@ impl Updater for DiscoScene {
     // Physical pixel size (correct on high-DPI, and when the CRT FBO is bound).
     let vp = current_viewport();
 
+    self.geometry.render(vp, self.cam_pos, self.cam_target, self.fov, &self.objects);
     self.render_volume(vp, ctx.time, false);
     self.bind_composite(vp, ctx.time);
   }

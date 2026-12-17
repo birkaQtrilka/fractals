@@ -1,0 +1,12 @@
+{
+  "objects": [
+    {
+      "name": "room",
+      "model": "assets/models/room/room.obj",
+      "position": [0.0, -3.0, 1.5],
+      "rotation_deg": [0.0, 0.0, 0.0],
+      "scale": [1.0, 1.0, 1.0],
+      "visible": true
+    }
+  ]
+}

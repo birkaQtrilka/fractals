@@ -11,6 +11,7 @@ mod compute_ext;
 mod util;
 mod crt;
 mod disco;
+mod scene3d;
 
 use crate::crt::{CrtEffect, CrtParams};
 use crate::compute_ext::ComputeExt;
@@ -264,6 +265,7 @@ fn main() {
     unsafe {
       if use_crt { crt.begin(); }
       glClear(GL_COLOR_BUFFER_BIT);
+      vao.bind();
       glDrawArrays(GL_TRIANGLES, 0, 3);
       if use_crt { crt.end(ctx.time); }
       win.swap_window();

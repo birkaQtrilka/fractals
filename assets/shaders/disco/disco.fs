@@ -27,7 +27,7 @@ out vec4 FragColor;
 
 // ---------------------------------------------------------------- tuning
 #define MAX_LIGHTS     8
-#define STEPS          64    // volumetric steps along the camera ray
+#define STEPS          32    // volumetric steps along the camera ray
 #define REFLECT_STEPS  12    // volumetric steps along a tile's reflected ray
 #define USE_NOISE_TEX
 
@@ -86,6 +86,17 @@ uniform float exposure;
 
 uniform vec3  room_min;       // room box, world units (camera + lamps should be inside)
 uniform vec3  room_max;
+
+// Rasterised .obj geometry (from the geometry pass).
+uniform sampler2D g_depth;      // hardware depth, 1.0 = nothing
+uniform float cam_near;
+uniform float cam_far;
+uniform int   procedural_room;  // 1 = analytic box room where no geometry covers the pixel
+#ifndef PASS_VOLUME
+uniform sampler2D g_albedo;     // rgb albedo, a metallic
+uniform sampler2D g_normal;     // xyz world normal, a roughness
+uniform sampler2D g_emissive;   // rgb emissive
+#endif
 
 // Spotlight cone with a virtual apex pushed back behind the lamp.
 // Each light's beam_start_radius sets the beam radius at the lamp plane,
@@ -177,6 +188,15 @@ vec3 camera_dir(vec2 frag, out float pix) {
   float f     = 2.0 * tan(radians(fov) * 0.5);
   pix = f / resolution.y;                  // ~radians per pixel
   return normalize(fwd + (uv.x * right + uv.y * up) * f);
+}
+
+// Distance along the ray to the rasterised geometry (1e30 = none).
+float geometry_t(float d, vec3 rd) {
+  if (d >= 1.0) return 1e30;
+  float z  = d * 2.0 - 1.0;
+  float vz = 2.0 * cam_near * cam_far / (cam_far + cam_near - z * (cam_far - cam_near));
+  vec3  fwd = normalize(cam_target - cam_pos);
+  return vz / dot(rd, fwd);
 }
 
 // ---------------------------------------------------------------- disco ball tiles
@@ -401,28 +421,19 @@ vec3 background(vec3 rd) {
 }
 
 #ifndef PASS_VOLUME
-// Floor / walls / ceiling at point p with inward-facing normal n.
-// `beams` adds the sparkle dots thrown by the ball's tiles (skipped in tile reflections
-// to keep them cheap).
-vec3 shade_room(vec3 p, vec3 n, bool beams) {
-  vec3 alb;
-  if (n.y > 0.5) {                                   // floor: checker
-    vec2  g  = floor(p.xz * 0.5);
-    float ch = mod(g.x + g.y, 2.0);
-    alb = mix(vec3(0.05, 0.045, 0.06), vec3(0.14, 0.12, 0.15), ch);
-  } else if (n.y < -0.5) {                           // ceiling
-    alb = vec3(0.04, 0.035, 0.05);
-  } else {                                           // walls: panels
-    vec2  uv   = abs(n.x) > 0.5 ? p.zy : p.xy;
-    vec2  f    = abs(fract(uv * 0.5) - 0.5);
-    float line = smoothstep(0.47, 0.5, max(f.x, f.y));
-    alb = vec3(0.10, 0.07, 0.14) * (1.0 - 0.6 * line);
-  }
+// Generic lit surface: .obj geometry and (via shade_room) the procedural room.
+// view = unit vector from the surface towards the viewer.
+vec3 shade_surface(vec3 p, vec3 n, vec3 alb, float metal, float rough, vec3 emis,
+                   vec3 view, bool beams) {
+  vec3  diff_alb = alb * (1.0 - metal);
+  vec3  spec_col = mix(vec3(0.04), alb, metal);
+  float shin     = exp2(1.0 + 9.0 * (1.0 - clamp(rough, 0.0, 1.0)));
 
-  vec3 col = alb * vec3(0.10, 0.07, 0.16);           // ambient
+  vec3 col = diff_alb * vec3(0.10, 0.07, 0.16) + emis;     // ambient + emissive
 
   int  n_lights = min(num_lights, MAX_LIGHTS);
-  vec3 lit = vec3(0.0);
+  vec3 lit_d = vec3(0.0);
+  vec3 lit_s = vec3(0.0);
   for (int l = 0; l < n_lights; l++) {
     Light L = lights[l];
     vec3  v  = p - L.pos;
@@ -431,17 +442,19 @@ vec3 shade_room(vec3 p, vec3 n, bool beams) {
     float cone = smoothstep(L.cos_outer, L.cos_inner, dot(ld, L.dir));
     if (cone <= 0.0) continue;
     float ndl = max(dot(n, -ld), 0.0);
-    lit += L.color * (cone * L.intensity / (1.0 + L.falloff * d2) * ndl
-                      * ball_shadow(p, L.pos));
+    if (ndl <= 0.0) continue;
+    vec3 li = L.color * (cone * L.intensity / (1.0 + L.falloff * d2) * ball_shadow(p, L.pos));
+    lit_d += li * ndl;
+    vec3 hv = normalize(-ld + view);
+    lit_s += li * (pow(max(dot(n, hv), 0.0), shin) * (shin + 8.0) * 0.0397887 * ndl);
   }
-  col += alb * lit * 1.5;
+  col += diff_alb * lit_d * 1.5 + spec_col * lit_s;
 
   if (beams && beam_gain > 0.0) {
     float cy = cos(ball_yaw), sy = sin(ball_yaw);
     vec3 spots = vec3(0.0);
     for (int l = 0; l < n_lights; l++) {
       if (lights[l].hits_ball != 0) {
-        // Passing n as "rd" makes the phase term forward-scattering, so dots look uniform.
         spots += ball_beam(lights[l], p, n, lights[l].inc, cy, sy);
       }
     }
@@ -450,11 +463,34 @@ vec3 shade_room(vec3 p, vec3 n, bool beams) {
   return col;
 }
 
+// Old hardcoded room, kept as a fallback / for tile reflections.
+vec3 shade_room(vec3 p, vec3 n, vec3 view, bool beams) {
+  vec3 alb;
+  if (n.y > 0.5) {
+    vec2  g  = floor(p.xz * 0.5);
+    float ch = mod(g.x + g.y, 2.0);
+    alb = mix(vec3(0.05, 0.045, 0.06), vec3(0.14, 0.12, 0.15), ch);
+  } else if (n.y < -0.5) {
+    alb = vec3(0.04, 0.035, 0.05);
+  } else {
+    vec2  uv   = abs(n.x) > 0.5 ? p.zy : p.xy;
+    vec2  f    = abs(fract(uv * 0.5) - 0.5);
+    float line = smoothstep(0.47, 0.5, max(f.x, f.y));
+    alb = vec3(0.10, 0.07, 0.14) * (1.0 - 0.6 * line);
+  }
+  return shade_surface(p, n, alb, 0.0, 0.85, vec3(0.0), view, beams);
+}
+
 // What a mirror tile "sees" besides the haze: the lit room + soft coloured lamp lobes.
 vec3 environment(vec3 h, vec3 r) {
-  vec3  wn;
-  float tw = room_exit(h, r, wn);
-  vec3  c  = shade_room(h + r * tw, wn, false);
+  vec3 c;
+  if (procedural_room != 0) {
+    vec3  wn;
+    float tw = room_exit(h, r, wn);
+    c = shade_room(h + r * tw, wn, -r, false);
+  } else {
+    c = background(r);   // tiles can't see the meshes yet (see notes)
+  }
   int n_lights = min(num_lights, MAX_LIGHTS);
   for (int l = 0; l < n_lights; l++) {
     Light L = lights[l];
@@ -557,8 +593,6 @@ vec3 lamp_glare(vec3 ro, vec3 rd, float t_block, float pix) {
 // ---------------------------------------------------------------- main
 void main() {
 #ifdef PASS_VOLUME
-  // gl_FragCoord is in low-res pixels; map it back to full-res screen coordinates so the
-  // ray matches the one the composite pass would have used at the same screen position.
   vec2 frag = gl_FragCoord.xy * (resolution / target_size);
   float jit = ign(gl_FragCoord.xy);
 #else
@@ -571,21 +605,33 @@ void main() {
   vec3  rd = camera_dir(frag, pix);
 
   vec3  wn;
-  float tw  = room_exit(ro, rd, wn);          // distance to the wall this ray ends on
+  float tw  = room_exit(ro, rd, wn);
   vec2  vb  = ray_sphere(ro, rd, volume_radius);
   float vt0 = max(vb.x, 0.0);
-  float vt1 = min(vb.y, tw);                  // haze stops at the wall
 
 #ifdef PASS_VOLUME
-  // Marches the whole volume up to the wall, ignoring the ball. Pixels that hit the ball
-  // never read this (they are marched at full res), and the ball interior is already
-  // shadowed / beam-free.
+  // Nearest of the four full-res texels under this low-res texel (keeps haze off object edges).
+  vec2  uv = gl_FragCoord.xy / target_size;
+  vec2  o  = 0.25 / target_size;
+  float d  = min(min(textureLod(g_depth, uv + vec2( o.x,  o.y), 0.0).r,
+                     textureLod(g_depth, uv + vec2(-o.x,  o.y), 0.0).r),
+                 min(textureLod(g_depth, uv + vec2( o.x, -o.y), 0.0).r,
+                     textureLod(g_depth, uv + vec2(-o.x, -o.y), 0.0).r));
+#else
+  float d = texelFetch(g_depth, ivec2(gl_FragCoord.xy), 0).r;
+#endif
+  float tg     = geometry_t(d, rd);
+  bool  has_geo = tg < tw + 0.02;             // geometry inside the room bounds wins
+  float t_surf = has_geo ? tg : tw;           // what this ray ends on
+  float vt1    = min(vb.y, t_surf);           // haze stops there
+
+#ifdef PASS_VOLUME
   float trans;
   vec3 vol = march(ro, rd, vt0, vt1, jit, STEPS, true, trans);
   FragColor = vec4(vol, trans);
 #else
   vec2 bh  = ray_sphere(ro, rd, ball_radius);
-  bool hit = bh.y > 0.0 && bh.x > 0.0;
+  bool hit = bh.y > 0.0 && bh.x > 0.0 && bh.x < t_surf;   // geometry can hide the ball
 
   float trans;
   vec3  vol;
@@ -597,14 +643,25 @@ void main() {
     vec4 v = textureLod(vol_tex, frag / resolution, 0.0);
     vol    = v.rgb;
     trans  = v.a;
-    base   = shade_room(ro + rd * tw, wn, true);
+    vec3 p = ro + rd * t_surf;
+    if (has_geo) {
+      ivec2 px = ivec2(gl_FragCoord.xy);
+      vec4 a   = texelFetch(g_albedo, px, 0);
+      vec4 nr  = texelFetch(g_normal, px, 0);
+      vec3 em  = texelFetch(g_emissive, px, 0).rgb;
+      base = shade_surface(p, normalize(nr.xyz), a.rgb, a.a, nr.a, em, -rd, true);
+    } else if (procedural_room != 0) {
+      base = shade_room(p, wn, -rd, true);
+    } else {
+      base = background(rd);
+    }
   }
 
   vec3 col = base * trans + vol;
-  col += lamp_glare(ro, rd, hit ? bh.x : tw, pix) * trans;
+  col += lamp_glare(ro, rd, hit ? bh.x : t_surf, pix) * trans;
   col = aces(col * exposure);
   col = pow(col, vec3(1.0 / 2.2));
-  col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;   // dither
+  col += (hash13(vec3(frag, 1.0)) - 0.5) / 255.0;
 
   FragColor = vec4(col, 1.0);
 #endif
